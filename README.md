@@ -42,13 +42,13 @@
 
 ## Introduction
 
-Imagine running a shop and keeping your records in nine different notebooks. One has your customers, one has your orders, one has your payments, and so on. Some pages are torn, some names are spelled in two different ways, and a few entries are simply missing. Now imagine your boss asks, "Which products make the most money, and are late deliveries upsetting customers?" You would spend days flipping between notebooks to find out.
+This project is an end to end business intelligence solution built on the public dataset of Olist, a Brazilian online marketplace. The dataset describes roughly 100,000 real orders, but the information is spread across nine separate files covering customers, orders, items, payments, reviews, products, sellers and locations. In that raw form it contains duplicated records, missing and inconsistent values, and dates stored as plain text, so no single file can answer a business question on its own.
 
-That is the situation this project solves.
+To solve this, I designed and built a data warehouse that collects the raw files, cleans and standardises them, and organises them into a structure made for reporting. The warehouse follows the Medallion Architecture, which moves data through three stages: Bronze (raw), Silver (cleaned) and Gold (ready for reporting). The whole process is automated with SQL Server Integration Services (SSIS), records every run in an audit log, and is verified by 10 automated quality checks, so the results are accurate, traceable and repeatable.
 
-I took the public records of a real Brazilian online marketplace called **Olist**, cleaned them up, organised them, and built an automated system that keeps them tidy. On top of that, I built three Power BI dashboards so that anyone, even someone who has never seen a database, can find answers in seconds.
+On top of the warehouse, I built a three page Power BI report that answers eight defined business questions. They cover revenue trends, product and seller performance, delivery speed, customer satisfaction, payment behaviour and customer retention. Decision makers can explore the answers with simple filters and no technical knowledge.
 
-You do not need a technical background to follow this document. Every step is explained in everyday language, and each technical word is explained in the [glossary](#plain-english-glossary) at the end.
+This document is written for a general audience. It follows the project phase by phase, explains what I did and why in everyday language, and presents the results. Any technical term is explained in the glossary at the end.
 
 Data Source: 🔗 https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce
 

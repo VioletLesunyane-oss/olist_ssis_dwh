@@ -7,72 +7,104 @@
 -- Q1: Monthly Revenue & Order Volume Trends (2017–2018)
 -- Tracks total items sold, distinct orders, product revenue, freight, and total revenue.
 -- ============================================================================
+USE [olist_dwh];
+GO
+
 SELECT 
-    d.[calendar_year],
-    d.[calendar_month],
-    d.[year_month],
-    COUNT(DISTINCT f.[order_id]) AS [total_orders],
-    COUNT(*) AS [total_items_sold],
-    SUM(f.[price]) AS [product_revenue],
-    SUM(f.[freight_value]) AS [freight_revenue],
-    SUM(f.[total_item_value]) AS [total_revenue]
+    DATEFROMPARTS(d.[calendar_year], d.[calendar_month], 1) AS [month_date],
+    SUM(f.[total_item_value])                              AS [monthly_revenue],
+    COUNT(DISTINCT f.[order_id])                           AS [order_count]
 FROM [gold].[fact_sales] AS f
 JOIN [gold].[dim_date] AS d 
     ON f.[date_key] = d.[date_key]
 WHERE d.[calendar_year] IN (2017, 2018)
   AND d.[date_key] <> -1
 GROUP BY 
-    d.[calendar_year], 
-    d.[calendar_month], 
-    d.[year_month]
+    DATEFROMPARTS(d.[calendar_year], d.[calendar_month], 1)
 ORDER BY 
-    d.[calendar_year], 
-    d.[calendar_month];
+    [month_date];
 GO
 
 -- ============================================================================
 -- Q2: Top 10 Product Categories by Revenue & Order Volume (English Names)
--- Ranks categories by total sales value and shows average item price.
+-- Ranks categories by total sales value.
 -- ============================================================================
+USE [olist_dwh];
+GO
+
 SELECT TOP 10
     p.[product_category_name_english] AS [category_english],
-    COUNT(DISTINCT f.[order_id]) AS [total_orders],
-    COUNT(*) AS [units_sold],
-    SUM(f.[total_item_value]) AS [total_revenue],
-    CAST(AVG(f.[price]) AS DECIMAL(10,2)) AS [avg_item_price]
+    SUM(f.[total_item_value])         AS [total_revenue]
 FROM [gold].[fact_sales] AS f
 JOIN [gold].[dim_product] AS p 
     ON f.[product_key] = p.[product_key]
 WHERE p.[product_key] <> -1
+  AND p.[product_category_name_english] <> N'Unknown'
 GROUP BY 
-    p.[product_category_name_english], 
+    p.[product_category_name_english]
 ORDER BY 
     [total_revenue] DESC;
 GO
 
 -- ============================================================================
--- Q3: Payment Method Breakdown (Share of Orders, Revenue & Installments)
--- Analyzes payment preferences, total spend, and average installment counts.
+-- Q3. Top 10 sellers by revenue and their average review score
 -- ============================================================================
-SELECT 
-    pt.[payment_type],
-    COUNT(DISTINCT fp.[order_id]) AS [distinct_orders],
-    COUNT(*) AS [payment_transactions],
-    SUM(fp.[payment_value]) AS [total_payment_value],
-    CAST(SUM(fp.[payment_value]) * 100.0 / SUM(SUM(fp.[payment_value])) OVER () AS DECIMAL(5,2)) AS [revenue_share_pct],
-    CAST(AVG(CAST(fp.[payment_installments] AS DECIMAL(10,2))) AS DECIMAL(5,2)) AS [avg_installments]
-FROM [gold].[fact_payments] AS fp
-JOIN [gold].[dim_payment_type] AS pt 
-    ON fp.[payment_type_key] = pt.[payment_type_key]
-GROUP BY 
-    pt.[payment_type]
-ORDER BY 
-    [total_payment_value] DESC;
+USE [olist_dwh];
 GO
+
+WITH seller_revenue AS (
+    SELECT 
+        s.[seller_id],
+        s.[seller_state],
+        COUNT(DISTINCT f.[order_id]) AS [total_orders],
+        SUM(f.[total_item_value])    AS [total_revenue]
+    FROM [gold].[fact_sales] AS f
+    JOIN [gold].[dim_seller] AS s 
+        ON f.[seller_key] = s.[seller_key]
+    WHERE s.[seller_key] <> -1
+    GROUP BY 
+        s.[seller_id],
+        s.[seller_state]
+),
+seller_reviews AS (
+    SELECT 
+        so.[seller_id],
+        CAST(AVG(CAST(r.[review_score] AS DECIMAL(5,2))) AS DECIMAL(3,2)) AS [avg_review_score]
+    FROM (
+        SELECT DISTINCT 
+            s.[seller_id], 
+            f.[order_id]
+        FROM [gold].[fact_sales] AS f
+        JOIN [gold].[dim_seller] AS s 
+            ON f.[seller_key] = s.[seller_key]
+        WHERE s.[seller_key] <> -1
+    ) AS so
+    JOIN [gold].[fact_reviews] AS r 
+        ON so.[order_id] = r.[order_id]
+    WHERE r.[review_score] IS NOT NULL
+    GROUP BY 
+        so.[seller_id]
+)
+SELECT TOP 10
+    rev.[seller_id],
+    rev.[seller_state],
+    rev.[total_orders],
+    rev.[total_revenue],
+    rvw.[avg_review_score]
+FROM seller_revenue AS rev
+LEFT JOIN seller_reviews AS rvw 
+    ON rev.[seller_id] = rvw.[seller_id]
+ORDER BY 
+    rev.[total_revenue] DESC;
+GO
+
 
 -- ============================================================================
 -- Q4: % of orders delivered late, by customer state
 -- ============================================================================
+USE [olist_dwh];
+GO
+
 WITH order_delivery AS (
     SELECT DISTINCT
         f.[order_id],
@@ -101,8 +133,10 @@ GO
 
 -- ============================================================================
 -- Q5: Top 10 States by Customer Spend & Average Order Value (AOV)
--- Compares regional purchasing power across Brazilian states.
 -- ============================================================================
+USE [olist_dwh];
+GO
+
 WITH route_deliveries AS (
     SELECT DISTINCT
         f.[order_id],
@@ -122,8 +156,6 @@ WITH route_deliveries AS (
       AND f.[days_to_deliver] IS NOT NULL
 )
 SELECT TOP 10
-    [seller_state],
-    [customer_state],
     CONCAT([seller_state], N' -> ', [customer_state]) AS [shipping_route],
     COUNT(*) AS [delivered_orders],
     CAST(AVG(CAST([days_to_deliver] AS DECIMAL(10,2))) AS DECIMAL(5,2)) AS [avg_delivery_days]
@@ -138,6 +170,10 @@ GO
 -- ============================================================================
 -- Q6: Payment type mix by revenue and average installments
 -- ============================================================================
+USE [olist_dwh];
+GO
+
+
 SELECT 
     pt.[payment_type],
     COUNT(DISTINCT fp.[order_id]) AS [distinct_orders],
@@ -156,8 +192,11 @@ GO
 
 
 -- ============================================================================
--- Q7: Does late delivery hurt review scores? (avg score: late vs on-time)
+-- 7. Repeat customer rate (customers with > 1 order, using customer_unique_id)
 -- ============================================================================
+USE [olist_dwh];
+GO
+
 WITH customer_orders AS (
     SELECT 
         c.[customer_unique_id],
@@ -183,6 +222,9 @@ GO
 -- Q8: Impact of Late Deliveries on Customer Review Scores
 -- Compares average review scores and 1-star rates for On-Time vs. Late orders.
 -- ============================================================================
+USE [olist_dwh];
+GO
+
 WITH order_timeliness AS (
     SELECT DISTINCT
         f.[order_id],
@@ -209,6 +251,8 @@ ORDER BY
 GO
 
 
+-- ============================================================================
+-- Key Perfomance Indicaters
 -- ============================================================================
 USE [olist_dwh];
 GO
@@ -266,3 +310,4 @@ CROSS JOIN delivery_kpis AS d
 CROSS JOIN review_kpis AS r
 CROSS JOIN customer_kpis AS c;
 GO
+

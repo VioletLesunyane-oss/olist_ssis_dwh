@@ -50,6 +50,8 @@ I took the public records of a real Brazilian online marketplace called **Olist*
 
 You do not need a technical background to follow this document. Every step is explained in everyday language, and each technical word is explained in the [glossary](#plain-english-glossary) at the end.
 
+Data Source: 🔗 https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce
+
 ---
 
 ## The Business Problem

@@ -1,452 +1,663 @@
-End-to-End Data Lineage --- Olist E-Commerce Data Warehouse
-Database: olist_dwh
-Architecture: Medallion (Source → Bronze → Silver → Gold →
-Consumption)
-ETL platform: SQL Server Integration Services (SSIS)
-Orchestration: SSIS Project Deployment Model
-Audit schema: etl
-1. Purpose and Scope
-This document describes the end-to-end movement and transformation of
-data through the Olist Data Warehouse. It traces the nine raw source CSV
-files through the Bronze, Silver and Gold layers, and documents the
-audit and reconciliation processes used to monitor ETL execution.
+# Data Lineage: Olist E-Commerce Data Warehouse
 
-The lineage covers:
-- Source files and their Bronze landing tables.
-- Bronze-to-Silver cleansing and transformation rules.
-- Silver-to-Gold dimension and fact-table loading.
-- Surrogate-key lookups and unknown-member handling.
-- Batch execution, load reconciliation and rejected-row logging.
-2. High-Level Architecture and Control-Flow Lineage
-The master package, 00_master.dtsx, orchestrates the ETL execution. It
-creates a unique batch_id in etl.batch_log and passes that
-identifier to the child packages so that the work performed during a
-pipeline execution can be traced.
-[ 9 Raw CSV Files (@[$Project::p_source_folder]) ]
-                         |
-                         v
-        01_bronze_load.dtsx (Truncate & Fast Load)
-                         |
-                         v
-             [ Bronze Layer: 9 Raw Landing Tables ]
-                         |
-                         +------------------------------> etl.load_log
-                         |                                  rows_read, rows_written
-                         v
-        02_silver_transform.dtsx
-        (Cleanse, Deduplicate, Cast, Lookup, Split)
-                         |
-                         v
-             [ Silver Layer: 9 Cleansed Tables ]
-                         |
-                         +------------------------------> etl.error_rows
-                         |                                  Quarantined bad rows
-                         |
-                         +------------------------------> etl.load_log
-                         |                                  rows_read, rows_written, rows_error
-                         |
-              +----------+-------------------+
-              |                              |
-              v                              v
-  03_gold_dimensions.dtsx         04_gold_facts.dtsx
-  (MERGE / SCD Type 2)             (Truncate & Reload +
-              |                    SSIS Lookups -> -1 Fallback)
-              v                              v
-  [ Gold Layer: 7 Dimensions ]     [ Gold Layer: 3 Facts ]
-              |                              |
-              +--------------+---------------+
-                             |
-                             v
-                      etl.load_log
-                 Gold load and row counts
-                             |
-                             v
-                 SQL_data_quality_gate
-                 (Automated Validation Rules)
-                             |
-                             v
-                      etl.batch_log
-              Updates end_ts and final status
-                 (SUCCEEDED / FAILED)
-2.1 SSIS Package Responsibilities
-  SSIS package                 Responsibility    Input             Output
-  00_master.dtsx             Orchestrates the  Pipeline          Sequential
-complete ETL      parameters and    child-package
-execution,        source-folder     execution and
-creates the batch parameter         batch audit
-identifier and                      record
-passes it to
-child packages.                     
+This document traces how data travels through the Olist data warehouse, from the original CSV files to the Power BI dashboards. For every layer it shows where the data comes from, what happens to it on the way, and where it goes next. It is written so that a business reader can follow the journey, and a technical reader can find the exact rules.
 
-  01_bronze_load.dtsx        Loads the raw CSV Nine source CSV   Nine Bronze
-files into Bronze files             tables
-landing tables.                     
+| | |
+|---|---|
+| **Project** | Olist E-Commerce Data Warehouse |
+| **Database** | `olist_dwh` on SQL Server |
+| **Architecture** | Medallion: Sources, Bronze, Silver, Gold, Consumption |
+| **ETL tool** | SQL Server Integration Services (SSIS) |
+| **Orchestration** | `00_master.dtsx` with a batch ID passed to every child package |
+| **Audit area** | `etl` schema |
+| **Consumption** | Power BI dashboards and T-SQL analytics queries |
+| **Related documents** | `data_dictionary.md`, `data_dictionary_plain_english.md` |
 
-  02_silver_transform.dtsx   Cleanses,         Bronze tables     Nine Silver
-deduplicates,                       tables and
-converts and                        rejected-row
-enriches the                        records
-Bronze data.                        
+---
 
-  03_gold_dimensions.dtsx    Loads and         Silver tables and Seven Gold
-maintains Gold    Gold geography    dimensions
-dimensions,       dimension
-including
-customer SCD Type
-2 history.                          
-04_gold_facts.dtsx         Loads the Gold    Silver tables and Three Gold fact
-fact tables and   Gold dimensions   tables
-resolves
-dimension
-surrogate keys.
-The SQL Server Agent / SSISDB Catalog is identified as an optional
-scheduling component.
-3. Source-to-Target Lineage Matrix
-The following matrix maps each source CSV file to its Bronze landing
-table, Silver cleansed table and Gold target table or tables.
-  Source CSV file                           Bronze landing table                               Silver cleansed table           Gold target table(s)
-  olist_customers_dataset.csv             bronze.olist_customers                           silver.customers              gold.dim_customer (SCD
-Type 2)
+## Table of Contents
 
-  olist_geolocation_dataset.csv           bronze.olist_geolocation                         silver.geolocation            gold.dim_geography
+1. [Purpose and Scope](#1-purpose-and-scope)
+2. [Lineage Overview](#2-lineage-overview)
+3. [Orchestration](#3-orchestration)
+4. [Source to Target Matrix](#4-source-to-target-matrix)
+5. [Bronze Layer Lineage](#5-bronze-layer-lineage)
+6. [Silver Layer Lineage](#6-silver-layer-lineage)
+7. [Gold Layer Lineage: Dimensions](#7-gold-layer-lineage-dimensions)
+8. [Gold Layer Lineage: Facts](#8-gold-layer-lineage-facts)
+9. [Column Level Lineage for Key Business Fields](#9-column-level-lineage-for-key-business-fields)
+10. [Consumption Lineage: From Gold to Dashboards](#10-consumption-lineage-from-gold-to-dashboards)
+11. [Audit, Logging and Quality Lineage](#11-audit-logging-and-quality-lineage)
+12. [Design Guarantees](#12-design-guarantees)
+13. [Impact Analysis](#13-impact-analysis)
+14. [Design Notes and Known Limitations](#14-design-notes-and-known-limitations)
+15. [End to End Summary](#15-end-to-end-summary)
 
-  olist_sellers_dataset.csv               bronze.olist_sellers                             silver.sellers                gold.dim_seller
+---
 
-  product_category_name_translation.csv   bronze.olist_product_category_name_translation   silver.category_translation   gold.dim_product
-(through English category
-lookup)
+## 1. Purpose and Scope
 
-  olist_products_dataset.csv              bronze.olist_products                            silver.products               gold.dim_product
+**Purpose.** Data lineage answers three questions: *where did this number come from, what was done to it, and what will break if something upstream changes?* This document gives a reliable answer to all three for every table in the warehouse.
 
-  olist_orders_dataset.csv                bronze.olist_orders                              silver.orders                 gold.dim_order_status,
-gold.dim_customer
-(valid-from dates),
-gold.fact_sales,
-gold.fact_payments,
-gold.fact_reviews
+**Scope.** The lineage covers:
 
-  olist_order_items_dataset.csv           bronze.olist_order_items                         silver.order_items            gold.fact_sales
+- The nine source CSV files and their Bronze landing tables
+- Cleaning and standardising rules from Bronze to Silver
+- Dimension and fact loading from Silver to Gold, including key lookups and Unknown member handling
+- The audit logbook, rejected row handling and quality checks
+- The link from Gold tables to Power BI measures, visuals and the eight business questions
 
-  olist_order_payments_dataset.csv        bronze.olist_order_payments                      silver.order_payments         gold.dim_payment_type,
-gold.fact_payments
+---
 
-  olist_order_reviews_dataset.csv         bronze.olist_order_reviews                       silver.order_reviews          gold.fact_reviews
-Generated T-SQL calendar loop             Not applicable                                     Not applicable                  gold.dim_date
-(2016-01-01 to 2019-12-31)
-4. Bronze Layer Lineage
-SSIS package: 01_bronze_load.dtsx
-Source: Nine raw CSV files
-Target schema: bronze
-4.1 Load Pattern
-The Bronze load uses the following pattern:
-1. Truncate the existing Bronze landing tables.
-2. Read the CSV files using SSIS Flat File Sources.
-3. Load the source columns into the corresponding Bronze tables using
-   OLE DB Destinations configured for Fast Load.
-4. Add data-lineage metadata to identify when and from where each row
-   was loaded.
-4.2 Column Handling
-- Source columns are passed through to Bronze using a one-to-one
-  column mapping.
-- Bronze source columns use NVARCHAR so that raw formatting
-  differences do not cause data-type conversion failures during
-  ingestion.
-- The original source values are retained in the raw landing layer.
-4.3 Lineage Metadata Columns
-  Metadata column         Purpose                 Value or source
-  dwh_load_ts           Records when the row    Load timestamp (GETDATE() in
-entered Bronze.         the supplied design)
+## 2. Lineage Overview
 
-  dwh_source_file       Identifies the CSV file Source filename derived from
-from which the row      @[$Project::p_source_folder]
-originated.             
-dwh_batch_id          Identifies the master   @[$Package::p_batch_id],
-ETL execution           passed from the master package
-associated with the
-row.
-5. Silver Layer Lineage and Transformation Rules
-SSIS package: 02_silver_transform.dtsx
-Source schema: bronze
-Target schema: silver
-5.1 Load Pattern
-Silver tables are truncated and reloaded, except for
-silver.category_translation, which preserves pre-seeded translations.
+```mermaid
+flowchart LR
+    subgraph SRC["SOURCES"]
+        CSV["9 Olist CSV files<br/>(folder set by project parameter)"]
+    end
 
-The Silver layer applies data cleansing, deduplication, data-type
-conversion, lookups and business-rule preparation. Rows that fail the
-specified validation conditions are directed to etl.error_rows.
-5.2 Table-by-Table Transformation Lineage
-  Target Silver table             Source Bronze table(s)                             Transformations and cleansing rules
-  silver.customers              bronze.olist_customers                           Trim customer_id and customer_unique_id. Left-pad customer_zip_code_prefix to
-five digits using RIGHT('00000' + zip, 5). Trim customer_city and convert
-customer_state to uppercase.
+    subgraph BRZ["BRONZE: raw copy"]
+        B["9 tables<br/>All columns as text<br/>Truncate and reload"]
+    end
 
-  silver.sellers                bronze.olist_sellers                             Trim seller_id. Left-pad seller_zip_code_prefix to five digits. Trim
-seller_city and convert seller_state to uppercase.
+    subgraph SLV["SILVER: cleaned"]
+        S["9 tables<br/>Typed, trimmed, de-duplicated"]
+    end
 
-  silver.geolocation            bronze.olist_geolocation                         Deduplicate approximately 1,000,000 raw coordinate readings to one row per five-digit
-geolocation_zip_code_prefix. Calculate AVG(latitude) and AVG(longitude) as
-DECIMAL(9,6) for each ZIP code prefix.
+    subgraph GLD["GOLD: star schema"]
+        D["7 dimensions"]
+        F["3 facts"]
+    end
 
-  silver.category_translation   bronze.olist_product_category_name_translation   Load standard Portuguese-to-English category mappings. Retain manually seeded
-mappings for pc_gamer and kitchen_portables_and_food_preparators.
+    subgraph CON["CONSUMPTION"]
+        PBI["Power BI<br/>3 dashboard pages"]
+        SQL["T-SQL<br/>8 analytics queries"]
+    end
 
-  silver.products               bronze.olist_products and                        Correct raw header typos: product_name_lenght to product_name_length, and
-silver.category_translation                      product_description_lenght to product_description_length. Convert
-product_weight_g to INT using SSIS Data Conversion. Retrieve the English category
-using SSIS Lookup lkp_category_translation; default missing values to 'Unknown'.
+    subgraph AUD["AUDIT: etl schema"]
+        L["batch_log<br/>load_log<br/>error_rows"]
+    end
 
-  silver.orders                 bronze.olist_orders                              Convert order_purchase_timestamp, order_approved_at,
-order_delivered_carrier_date, order_delivered_customer_date and
-order_estimated_delivery_date to DATETIME2. Preserve NULL delivery dates for
-cancelled or undelivered orders. Derive is_delivered as BIT (1 when
-order_status = 'delivered', otherwise 0). Route rows with NULL keys or failed
-purchase timestamps to etl.error_rows using SSIS Conditional Split.
+    CSV -->|"01_bronze_load"| B
+    B -->|"02_silver_transform"| S
+    S -->|"03_gold_dimensions"| D
+    S -->|"04_gold_facts"| F
+    D -.->|"key lookups"| F
+    D --> PBI
+    F --> PBI
+    D --> SQL
+    F --> SQL
 
-  silver.order_items            bronze.olist_order_items                         Convert order_item_id to INT, shipping_limit_date to DATETIME2, and price
-and freight_value to DECIMAL(10,2). Derive
-total_item_value = price + freight_value.
+    B -.->|"row counts"| L
+    S -.->|"row counts and rejected rows"| L
+    D -.->|"row counts"| L
+    F -.->|"row counts"| L
+```
 
-  silver.order_payments         bronze.olist_order_payments                      Map 'not_defined' payment types to 'Unknown'. Convert payment_sequential and
-payment_installments to INT, and payment_value to DECIMAL(10,2).
-silver.order_reviews          bronze.olist_order_reviews                       Deduplicate records sharing the same review_id using
-ROW_NUMBER() OVER (PARTITION BY review_id ORDER BY review_answer_timestamp DESC).
-Convert review_score to TINYINT and survey timestamps to DATETIME2.
-6. Gold Layer Lineage --- Dimension Tables
-SSIS package: 03_gold_dimensions.dtsx
-Source schema: silver
-Target schema: gold
-6.1 Dimension Load Pattern
-Gold dimensions use an idempotent MERGE / INSERT WHERE NOT EXISTS
-approach. They are not truncated during normal package execution so that
-surrogate keys remain stable across re-runs.
+<p align="center">
+  <img src="olist_dwh_medallion_architecture.PNG" alt="Medallion architecture" width="100%">
+</p>
 
-Each dimension includes a pre-seeded -1 member representing Unknown.
-6.2 Dimension Lineage Matrix
-  Gold dimension            Upstream source(s)        Lineage and
-key-generation logic
-  gold.dim_date           Generated T-SQL date loop Generates one row per
-calendar day from
-2016-01-01 to
-2019-12-31. Includes
-year, quarter, month,
-year_month, ISO
-weekday (1 = Monday
-to 7 = Sunday) and
-is_weekend.
+---
 
-  gold.dim_geography      silver.geolocation      Merges distinct ZIP
-code prefix values and
-assigns geography_key
-using INT IDENTITY.
-Loaded first so that
-dim_customer and
-dim_seller can
-resolve
-geography_key.
+## 3. Orchestration
 
-  gold.dim_product        silver.products         Merges on product_id
-to assign
-product_key. Stores
-Portuguese and English
-category names and
-physical product
-dimensions.
+One master package runs the whole pipeline. It creates a batch ID first and hands that ID to every child package, so every row loaded and every log entry can be traced to a single run.
 
-  gold.dim_seller         silver.sellers and      Merges on seller_id
-gold.dim_geography      to assign seller_key.
-Links to
-geography_key; uses
--1 when the ZIP code
-prefix cannot be found.
+```mermaid
+flowchart TD
+    A["etl_batch_log<br/>Create batch_id, status RUNNING"] --> B["Run 01_bronze_load.dtsx"]
+    B --> C["Run 02_silver_transform.dtsx"]
+    C --> D["Run 03_gold_dimensions.dtsx"]
+    D --> E["Run 04_gold_facts.dtsx"]
+    E -->|"all steps succeeded"| F["Mark batch SUCCEEDED"]
+    B -.->|"failure"| G["Mark batch FAILED"]
+    C -.->|"failure"| G
+    D -.->|"failure"| G
+    E -.->|"failure"| G
+    F --> H["End batch<br/>Stamp end_ts"]
+    G --> H
+```
 
-  gold.dim_order_status   silver.orders           Merges distinct
-order_status values
-with the is_delivered
-flag (1 or 0).
+### 3.1 Package responsibilities
 
-  gold.dim_payment_type   silver.order_payments   Merges distinct payment
-types, including
-credit_card,
-boleto, voucher,
-debit_card and
-Unknown.
-gold.dim_customer       silver.customers,       Implements SCD Type 2.
-silver.orders and       Tracks historical
-gold.dim_geography      changes in
-customer_city and
-customer_state per
-customer_unique_id,
-ordered by earliest
-order_purchase_ts.
-Manages valid_from,
-valid_to
-(9999-12-31 for the
-active record) and
-is_current (1 for
-current, 0 for
-historical).
-6.3 Dimension Load Dependency
-gold.dim_geography is loaded before gold.dim_customer and
-gold.dim_seller because those dimensions require geography
-surrogate-key resolution.
-7. Gold Layer Lineage --- Fact Tables
-SSIS package: 04_gold_facts.dtsx
-Source schema: silver
-Target schema: gold
-7.1 Fact Load Pattern
-The fact tables use a sequential truncate-and-reload pattern in the
-following order:
-1. gold.fact_sales
-2. gold.fact_payments
-3. gold.fact_reviews
-SSIS Lookup transformations are configured with Ignore Failure,
-followed by a Derived Column transformation using REPLACENULL(key, -1)
-to assign the -1 Unknown surrogate key when a lookup does not resolve.
-7.2 Fact Table Lineage Matrix
-  Gold fact table        Grain             Upstream Silver sources    Surrogate-key lookups and measures
-  gold.fact_sales      One row per order silver.order_items,      Lookups: date_key using order_purchase_ts; active-version customer_key; product_key;
-item              silver.orders and        seller_key; and order_status_key. All unresolved lookups fall back to -1. Measures: price,
-silver.customers         freight_value and total_item_value. Delivery metrics when is_delivered = 1:
-days_to_deliver = DATEDIFF(DAY, order_purchase_ts, order_delivered_customer_date);
-delivery_delay_days = DATEDIFF(DAY, order_estimated_delivery_date, order_delivered_customer_date);
-is_late = CASE WHEN order_delivered_customer_date > order_estimated_delivery_date THEN 1 ELSE 0 END.
+| Package | Responsibility | Reads from | Writes to |
+|---|---|---|---|
+| `00_master.dtsx` | Creates the batch, runs the child packages in order, records the final status | Project parameters | `etl.batch_log` |
+| `01_bronze_load.dtsx` | Loads each CSV file into its Bronze table | 9 CSV files | 9 Bronze tables, `etl.load_log` |
+| `02_silver_transform.dtsx` | Cleans, de-duplicates, converts types and routes bad rows | Bronze tables | 9 Silver tables, `etl.load_log`, `etl.error_rows` |
+| `03_gold_dimensions.dtsx` | Builds the 7 dimensions, including customer history | Silver tables, `gold.dim_geography` | 7 Gold dimensions, `etl.load_log` |
+| `04_gold_facts.dtsx` | Builds the 3 fact tables and resolves dimension keys | Silver tables, Gold dimensions | 3 Gold facts, `etl.load_log` |
 
-  gold.fact_payments   One row per       silver.order_payments,   Lookups: date_key using order_purchase_ts; customer_key; and payment_type_key. All
-payment line      silver.orders and        unresolved lookups fall back to -1. Measures: payment_installments and payment_value.
-silver.customers         
-gold.fact_reviews    One row per       silver.order_reviews,    Lookups: date_key using review_creation_date and customer_key. All unresolved lookups fall
-review            silver.orders and        back to -1. Measures/attributes: review_score, review_creation_date and
-silver.customers         review_answer_timestamp.
-7.3 Unknown Surrogate-Key Handling
-The Gold dimensions contain a pre-seeded -1 Unknown member. During
-fact loading, unresolved SSIS Lookup results are replaced with -1
-using the Derived Column expression:
-REPLACENULL(key, -1)
-This allows fact rows to retain their dimension-key relationship when a
-matching dimension record is not found.
-8. Audit, Logging and Reconciliation Lineage
-Schema: etl
+---
 
-The audit and logging layer records batch execution details, table-level
-load statistics and rejected Silver records. The batch_id links the
-records generated during a pipeline execution.
-8.1 Audit Tables
-  Audit table             Information captured    Purpose
-  etl.batch_log         batch_id, start_ts, Tracks each execution
-end_ts and status   of 00_master.dtsx.
-Status progresses from
-RUNNING to
-SUCCEEDED or
-FAILED.
+## 4. Source to Target Matrix
 
-  etl.load_log          Package, table,         Records load and
-rows_read,            reconciliation
-rows_written and      information across the
-rows_error, linked by 28 table loads: 9
-batch_id              Bronze, 9 Silver, 7
-Gold dimensions and 3
-Gold facts.
-etl.error_rows        batch_id,             Stores rejected Silver
-table_name,           records so that failed
-logged_ts and         rows are not silently
-pipe-delimited raw row  lost.
-snapshots
-8.2 Batch Execution Lineage
-1. 00_master.dtsx starts an execution and creates a unique
-   batch_id.
-2. The batch record is created in etl.batch_log with a RUNNING
-   status and a start timestamp.
-3. The master package passes the batch identifier to its child
-   packages.
-4. The Bronze, Silver and Gold package loads write their table-level
-   load statistics to etl.load_log.
-5. Rejected Silver rows are written to etl.error_rows.
-6. The SQL_data_quality_gate runs the automated validation rules.
-7. The batch record is updated with the end timestamp and final status:
-   SUCCEEDED or FAILED.
-8.3 Reconciliation
-The etl.load_log table provides the row-count information used to
-monitor the number of records read, written and rejected by each table
-load.
+This matrix follows each source file through every layer.
 
-The supplied design specifies logging across 28 table loads:
+| Source CSV file | Bronze table | Silver table | Gold target |
+|---|---|---|---|
+| `olist_customers_dataset.csv` | `bronze.olist_customers` | `silver.customers` | `gold.dim_customer` (SCD Type 2) |
+| `olist_geolocation_dataset.csv` | `bronze.olist_geolocation` | `silver.geolocation` | `gold.dim_geography` |
+| `olist_sellers_dataset.csv` | `bronze.olist_sellers` | `silver.sellers` | `gold.dim_seller` |
+| `product_category_name_translation.csv` | `bronze.olist_product_category_name_translation` | `silver.category_translation` | `gold.dim_product` (through the English category lookup in `silver.products`) |
+| `olist_products_dataset.csv` | `bronze.olist_products` | `silver.products` | `gold.dim_product` |
+| `olist_orders_dataset.csv` | `bronze.olist_orders` | `silver.orders` | `gold.dim_order_status`, `gold.dim_customer` (valid from dates), `gold.fact_sales`, `gold.fact_payments`, `gold.fact_reviews` |
+| `olist_order_items_dataset.csv` | `bronze.olist_order_items` | `silver.order_items` | `gold.fact_sales` |
+| `olist_order_payments_dataset.csv` | `bronze.olist_order_payments` | `silver.order_payments` | `gold.dim_payment_type`, `gold.fact_payments` |
+| `olist_order_reviews_dataset.csv` | `bronze.olist_order_reviews` | `silver.order_reviews` | `gold.fact_reviews` |
+| Generated by a T-SQL calendar script | Not applicable | Not applicable | `gold.dim_date` (2016-01-01 to 2019-12-31) |
 
-  Layer               Number of tables
-  Bronze                             9
-Silver                             9
-Gold dimensions                    7
-Gold facts                         3
-Total                     28
-9. Data Lineage and Design Guarantees
-The supplied architecture identifies the following design guarantees:
-- Re-runnable: The same counts are expected on every run.
-- Stable dimension keys: Gold dimensions use idempotent loading
-  and are not truncated during normal execution.
-- Consistent naming: Schema, table and package naming is kept
-  consistent throughout the pipeline.
-- No hard-coded paths: The source-folder path is supplied through
-  the project parameter @[$Project::p_source_folder].
-- Raw-data retention: Raw CSV data is kept out of the Gold
-  reporting layer.
-- Unknown-member handling: Gold dimensions contain a -1 Unknown
-  member, and unresolved fact lookups use that key.
-- Rejected-row traceability: Rejected Silver records are captured
-  in etl.error_rows.
-- Batch traceability: The batch_id connects package execution,
-  load statistics and rejected-row records.
-10. Gold Layer Consumption
-The Gold layer is the business-ready reporting layer. It exposes the
-dimensional model and fact tables for analytical queries and reporting.
+### 4.1 Silver to Gold dependencies
 
-The documented consumption tools are:
-- Power BI: Dashboards and business reporting using the Gold
-  layer.
-- T-SQL / SSMS: Analytical queries against the Gold tables,
-  including the documented 06_analytics_queries.sql script.
-The documented reporting focus includes revenue, delivery and review
-insights.
-11. End-to-End Lineage Summary
-  Pipeline stage    Input             Main activity     Output
-  Source            Nine raw Olist    Provides the      Raw CSV files
-CSV files         original
-e-commerce data.  
+To keep the picture readable, each Gold table is shown on its own row. Every row reads from left to right: the tables on the left feed the Gold table on the right. Dashed boxes are Gold tables that are used as inputs, not Silver tables.
 
-  Bronze            Raw CSV files     Truncate and Fast Nine Bronze
-Load; preserve    landing tables
-source values and
-add lineage
-metadata.         
+**Colour guide:** grey boxes are Silver tables, dark boxes are the Gold tables being built, dashed boxes are other Gold tables used as inputs.
 
-  Silver            Bronze tables     Cleanse,          Nine Silver tables
-deduplicate,      and error records
-convert data
-types, enrich
-categories and
-route rejected
-rows.             
+#### Gold dimensions
 
-  Gold dimensions   Silver tables and Build dimensions, Seven Gold
-generated         assign surrogate  dimensions
-calendar          keys and maintain
-customer SCD Type
-2 history.        
+```mermaid
+flowchart LR
+    subgraph R1["Geography"]
+        direction LR
+        g1["silver.geolocation"] --> g2["gold.dim_geography"]
+    end
 
-  Gold facts        Silver tables and Resolve dimension Three Gold fact
-Gold dimensions   keys, apply       tables
-Unknown fallbacks
-and calculate
-fact measures.    
+    subgraph R2["Customer (history kept)"]
+        direction LR
+        c1["silver.customers"] --> c4["gold.dim_customer"]
+        c2["silver.orders<br/>valid_from dates"] --> c4
+        c3["gold.dim_geography<br/>geography_key"] --> c4
+    end
 
-  Audit and logging Master and child  Track batch       etl.batch_log,
-package           status, row       etl.load_log,
-executions        counts and        etl.error_rows
-rejected records. 
-Consumption       Gold dimensions   Support           Power BI
-and facts         analytical        dashboards and
-queries and       T-SQL analysis
-reporting.
-End of document
-Project: Olist E-Commerce Data Warehouse (olist_dwh)
-Lineage coverage: Source → Bronze → Silver → Gold → Consumption,
-including ETL audit and error logging.
+    subgraph R3["Seller"]
+        direction LR
+        s1["silver.sellers"] --> s3["gold.dim_seller"]
+        s2["gold.dim_geography<br/>geography_key"] --> s3
+    end
+
+    subgraph R4["Product"]
+        direction LR
+        p1["silver.category_translation"] --> p2["silver.products<br/>English category added"]
+        p2 --> p3["gold.dim_product"]
+    end
+
+    subgraph R5["Order status"]
+        direction LR
+        o1["silver.orders"] --> o2["gold.dim_order_status"]
+    end
+
+    subgraph R6["Payment type"]
+        direction LR
+        y1["silver.order_payments"] --> y2["gold.dim_payment_type"]
+    end
+
+    subgraph R7["Date"]
+        direction LR
+        d1["Generated calendar script<br/>2016 to 2019"] --> d2["gold.dim_date"]
+    end
+
+    classDef silver fill:#EEF1F0,stroke:#8FA2A0,color:#1A3637;
+    classDef gold fill:#1A3637,stroke:#1A3637,color:#FFFFFF;
+    classDef input fill:#FFFFFF,stroke:#678180,color:#1A3637,stroke-dasharray:4 3;
+
+    class g1,c1,c2,s1,p1,p2,o1,y1,d1 silver;
+    class g2,c4,s3,p3,o2,y2,d2 gold;
+    class c3,s2 input;
+```
+
+`gold.dim_geography` is loaded first, because `dim_customer` and `dim_seller` both need its `geography_key`.
+
+#### Gold facts
+
+Each fact is built from Silver data on the left and then looks up its keys in the Gold dimensions on the right.
+
+```mermaid
+flowchart LR
+    subgraph F1["Sales"]
+        direction LR
+        a1["silver.order_items"] --> a4["gold.fact_sales"]
+        a2["silver.orders"] --> a4
+        a3["silver.customers"] --> a4
+        a5["Dimensions<br/>date, customer, product,<br/>seller, order status"] -.->|"surrogate keys"| a4
+    end
+
+    subgraph F2["Payments"]
+        direction LR
+        b1["silver.order_payments"] --> b4["gold.fact_payments"]
+        b2["silver.orders"] --> b4
+        b3["silver.customers"] --> b4
+        b5["Dimensions<br/>date, customer,<br/>payment type"] -.->|"surrogate keys"| b4
+    end
+
+    subgraph F3["Reviews"]
+        direction LR
+        c1["silver.order_reviews"] --> c4["gold.fact_reviews"]
+        c2["silver.orders"] --> c4
+        c3["silver.customers"] --> c4
+        c5["Dimensions<br/>date, customer"] -.->|"surrogate keys"| c4
+    end
+
+    classDef silver fill:#EEF1F0,stroke:#8FA2A0,color:#1A3637;
+    classDef gold fill:#1A3637,stroke:#1A3637,color:#FFFFFF;
+    classDef input fill:#FFFFFF,stroke:#678180,color:#1A3637,stroke-dasharray:4 3;
+
+    class a1,a2,a3,b1,b2,b3,c1,c2,c3 silver;
+    class a4,b4,c4 gold;
+    class a5,b5,c5 input;
+```
+
+All dimensions are loaded before any fact, so every key lookup has a dimension row to find.
+
+---
+
+## 5. Bronze Layer Lineage
+
+**Package:** `01_bronze_load.dtsx`
+**Source:** 9 CSV files
+**Target:** `bronze` schema, 9 tables
+
+### 5.1 Load pattern
+
+1. All Bronze tables are emptied (truncated).
+2. Each CSV file is read by its own data flow.
+3. The number of rows read is counted.
+4. Lineage metadata columns are added.
+5. The rows are loaded into the matching Bronze table, and the number of rows written is counted.
+6. A SQL task writes the counts to `etl.load_log`.
+
+```mermaid
+flowchart LR
+    A["Flat File Source"] --> B["Row Count<br/>rows read"]
+    B --> C["Derived Columns<br/>source file and batch id"]
+    C --> D["Row Count<br/>rows written"]
+    D --> E["OLE DB Destination<br/>Bronze table"]
+```
+
+### 5.2 Column handling
+
+- Source columns pass straight through with a one to one mapping.
+- Bronze stores every source column as text (`NVARCHAR`), so unexpected symbols or formats can never cause a conversion failure during loading.
+- Source column names are kept exactly as received, including the spelling mistakes `product_name_lenght` and `product_description_lenght`.
+
+### 5.3 Lineage metadata columns
+
+| Column | Purpose | Where the value comes from |
+|---|---|---|
+| `dwh_load_ts` | When the row entered Bronze | Default value in SQL Server (current time) |
+| `dwh_source_file` | The CSV file the row came from | Set by SSIS from the source folder path |
+| `dwh_batch_id` | The pipeline run that loaded the row | Passed down from the master package (`p_batch_id`) |
+
+---
+
+## 6. Silver Layer Lineage
+
+**Package:** `02_silver_transform.dtsx`
+**Source:** `bronze` schema
+**Target:** `silver` schema, 9 tables
+
+### 6.1 Load pattern
+
+All nine Silver tables are truncated at the start of each run and rebuilt from Bronze. Each table has its own data flow followed by a logging task. Because Silver is always rebuilt from Bronze, it can be reproduced at any time.
+
+Rows that fail a validation rule are not dropped. A Conditional Split sends them to `etl.error_rows`, together with the reason.
+
+### 6.2 Table by table transformations
+
+| Silver table | Bronze source | Transformations |
+|---|---|---|
+| `silver.customers` | `bronze.olist_customers` | Trim the IDs. Pad `customer_zip_code_prefix` to five digits. Trim and standardise the city. Convert the state code to capitals. |
+| `silver.sellers` | `bronze.olist_sellers` | Trim `seller_id`. Pad `seller_zip_code_prefix` to five digits. Trim and standardise the city. Convert the state code to capitals. |
+| `silver.geolocation` | `bronze.olist_geolocation` | Reduce about 1,000,000 coordinate readings to one row per five digit postal code prefix. Average the latitude and longitude. Choose the most frequent city for the prefix. |
+| `silver.category_translation` | `bronze.olist_product_category_name_translation` | Load the Portuguese to English mapping. Add the two missing translations, `pc_gamer` and `kitchen_portables_and_food_preparators`. |
+| `silver.products` | `bronze.olist_products` and `silver.category_translation` | Correct the misspelt headers (`lenght` to `length`). Convert measurements to whole numbers. Look up the English category name. Set missing categories to `Unknown`. |
+| `silver.orders` | `bronze.olist_orders` | Convert the five date columns to date and time. Keep empty delivery dates for cancelled or undelivered orders. Derive `is_delivered` (1 when the status is `delivered`). Send rows with missing keys or unreadable purchase dates to `etl.error_rows`. |
+| `silver.order_items` | `bronze.olist_order_items` | Convert `order_item_id` to a whole number, `shipping_limit_date` to date and time, and `price` and `freight_value` to money. Derive `total_item_value` as price plus freight. |
+| `silver.order_payments` | `bronze.olist_order_payments` | Map the payment type `not_defined` to `Unknown`. Convert `payment_sequential` and `payment_installments` to whole numbers and `payment_value` to money. |
+| `silver.order_reviews` | `bronze.olist_order_reviews` | Remove duplicate reviews by keeping the latest answer for each `review_id`. Convert `review_score` to a small whole number and the survey timestamps to date and time. |
+
+### 6.3 Silver lineage metadata
+
+Each Silver row carries `dwh_load_ts` and `dwh_batch_id`, so every Silver row can be traced to the run that produced it.
+
+---
+
+## 7. Gold Layer Lineage: Dimensions
+
+**Package:** `03_gold_dimensions.dtsx`
+**Source:** `silver` schema
+**Target:** `gold` schema, 7 dimension tables
+
+### 7.1 Load pattern
+
+Dimensions are **not** truncated during normal runs. They are loaded with a `MERGE` or an `INSERT ... WHERE NOT EXISTS`, so a row keeps the same surrogate key from run to run. Every dimension includes a pre-seeded row with key `-1` and the value `Unknown`.
+
+### 7.2 Dimension lineage matrix
+
+| Gold dimension | Upstream source | How it is built |
+|---|---|---|
+| `gold.dim_date` | Generated T-SQL date loop | One row per calendar day from 2016-01-01 to 2019-12-31, with year, quarter, month, `year_month`, weekday (1 is Monday) and `is_weekend`. Inserts only dates that do not exist yet. |
+| `gold.dim_geography` | `silver.geolocation` | Merges one row per postal code prefix and assigns `geography_key`. |
+| `gold.dim_product` | `silver.products` | Merges on `product_id` and assigns `product_key`. Holds Portuguese and English category names and the physical measurements. |
+| `gold.dim_seller` | `silver.sellers`, `gold.dim_geography` | Merges on `seller_id` and assigns `seller_key`. Looks up `geography_key`, using `-1` when the postal code is not found. |
+| `gold.dim_order_status` | `silver.orders` | Merges the distinct order statuses with the `is_delivered` flag. |
+| `gold.dim_payment_type` | `silver.order_payments` | Merges the distinct payment types: `credit_card`, `boleto`, `voucher`, `debit_card` and `Unknown`. |
+| `gold.dim_customer` | `silver.customers`, `silver.orders`, `gold.dim_geography` | Slowly Changing Dimension Type 2. See section 7.3. |
+
+### 7.3 Customer history (SCD Type 2)
+
+Olist gives a customer a new `customer_id` on every order, so the permanent `customer_unique_id` is used to recognise the same person.
+
+1. For each `customer_unique_id`, every distinct combination of postal code, city and state is found.
+2. `valid_from` is the earliest purchase time seen for that combination. If a customer has no order, `2016-01-01` is used.
+3. `valid_to` is the `valid_from` of the next version. The latest version gets `9999-12-31`.
+4. `is_current` is `1` for the latest version and `0` for earlier ones.
+5. An existing open version is closed when a newer one arrives. New versions are inserted only if they do not already exist, so re-running the package creates no duplicates.
+
+### 7.4 Load dependency
+
+`gold.dim_geography` must load before `gold.dim_customer` and `gold.dim_seller`, because both look up `geography_key`.
+
+```mermaid
+flowchart LR
+    A["dim_date"] --> B["dim_geography"]
+    B --> C["dim_product"]
+    C --> D["dim_seller"]
+    D --> E["dim_order_status"]
+    E --> F["dim_payment_type"]
+    F --> G["dim_customer"]
+    G --> H["Log row counts"]
+```
+
+---
+
+## 8. Gold Layer Lineage: Facts
+
+**Package:** `04_gold_facts.dtsx`
+**Source:** `silver` schema and the Gold dimensions
+**Target:** `gold` schema, 3 fact tables
+
+### 8.1 Load pattern
+
+The fact tables are truncated and fully reloaded each run, in this order: `fact_sales`, `fact_payments`, `fact_reviews`. This happens only after all dimensions are loaded. Each fact follows the same data flow:
+
+```mermaid
+flowchart LR
+    A["OLE DB Source<br/>Silver query"] --> B["Lookups<br/>Ignore failure"]
+    B --> C["Derived Columns<br/>REPLACENULL key, -1<br/>plus load metadata"]
+    C --> D["Row Count"]
+    D --> E["OLE DB Destination<br/>Gold fact"]
+```
+
+### 8.2 Fact lineage matrix
+
+| Gold fact | One row stands for | Silver sources | Keys resolved by lookup | Measures and derived fields |
+|---|---|---|---|---|
+| `gold.fact_sales` | One item within an order | `silver.order_items`, `silver.orders`, `silver.customers` | `date_key` (purchase date), `customer_key`, `product_key`, `seller_key`, `order_status_key` | `price`, `freight_value`, `total_item_value`, `days_to_deliver`, `delivery_delay_days`, `is_late` |
+| `gold.fact_payments` | One payment line | `silver.order_payments`, `silver.orders`, `silver.customers` | `date_key` (purchase date), `customer_key`, `payment_type_key` | `payment_installments`, `payment_value` |
+| `gold.fact_reviews` | One review | `silver.order_reviews`, `silver.orders`, `silver.customers` | `date_key` (review creation date), `customer_key` | `review_score`, `review_creation_date`, `review_answer_timestamp` |
+
+### 8.3 Derived delivery fields
+
+These three fields are calculated for delivered orders only. For any other order they stay empty (NULL).
+
+| Field | Rule |
+|---|---|
+| `days_to_deliver` | Number of days from `order_purchase_ts` to `order_delivered_customer_date` |
+| `delivery_delay_days` | Number of days from `order_estimated_delivery_date` to `order_delivered_customer_date`. Negative means early, positive means late. |
+| `is_late` | `1` if the delivery date is later than the estimated delivery date, otherwise `0` |
+
+### 8.4 Unknown key handling
+
+Lookups are set to **Ignore failure**, so a row that finds no match is not rejected. A Derived Column then applies `REPLACENULL(key, -1)`, which attaches the row to the `Unknown` member. Every fact row therefore holds a valid key for every dimension.
+
+### 8.5 Customer key resolution
+
+All three facts resolve `customer_key` by matching `customer_unique_id` against the **current** row of `gold.dim_customer` (`is_current = 1`). Every fact row for a person therefore points to that person's latest version. See [section 14](#14-design-notes-and-known-limitations).
+
+---
+
+## 9. Column Level Lineage for Key Business Fields
+
+This table follows individual columns from the source file to the Gold table that reports use.
+
+| Business field | Gold column | Silver column and rule | Bronze column | Source file column |
+|---|---|---|---|---|
+| Item price | `fact_sales.price` | `silver.order_items.price` converted to money | `bronze.olist_order_items.price` | `price` in `olist_order_items_dataset.csv` |
+| Delivery cost | `fact_sales.freight_value` | `silver.order_items.freight_value` converted to money | `bronze.olist_order_items.freight_value` | `freight_value` in `olist_order_items_dataset.csv` |
+| Item total value | `fact_sales.total_item_value` | `silver.order_items.total_item_value` = price + freight_value | Calculated from the two Bronze columns above | Calculated |
+| Days to deliver | `fact_sales.days_to_deliver` | Calculated from `silver.orders.order_purchase_ts` and `order_delivered_customer_date` | `order_purchase_timestamp`, `order_delivered_customer_date` | The same names in `olist_orders_dataset.csv` |
+| Late flag | `fact_sales.is_late` | Compares `order_delivered_customer_date` with `order_estimated_delivery_date` | `order_delivered_customer_date`, `order_estimated_delivery_date` | The same names in `olist_orders_dataset.csv` |
+| Delivered flag | `dim_order_status.is_delivered` | `silver.orders.is_delivered` (1 when status is `delivered`) | `bronze.olist_orders.order_status` | `order_status` in `olist_orders_dataset.csv` |
+| Payment amount | `fact_payments.payment_value` | `silver.order_payments.payment_value` converted to money | `bronze.olist_order_payments.payment_value` | `payment_value` in `olist_order_payments_dataset.csv` |
+| Instalments | `fact_payments.payment_installments` | `silver.order_payments.payment_installments` converted to a whole number | `bronze.olist_order_payments.payment_installments` | `payment_installments` in `olist_order_payments_dataset.csv` |
+| Payment method | `dim_payment_type.payment_type` | `silver.order_payments.payment_type` (`not_defined` becomes `Unknown`) | `bronze.olist_order_payments.payment_type` | `payment_type` in `olist_order_payments_dataset.csv` |
+| Review score | `fact_reviews.review_score` | `silver.order_reviews.review_score` after removing duplicate reviews | `bronze.olist_order_reviews.review_score` | `review_score` in `olist_order_reviews_dataset.csv` |
+| English category | `dim_product.product_category_name_english` | `silver.products.product_category_name_english` from the lookup in `silver.category_translation`, `Unknown` if missing | `bronze.olist_products.product_category_name` and the translation table | `product_category_name` and `product_category_name_english` |
+| Real customer | `dim_customer.customer_unique_id` | `silver.customers.customer_unique_id` trimmed | `bronze.olist_customers.customer_unique_id` | `customer_unique_id` in `olist_customers_dataset.csv` |
+| Customer state | `dim_customer.customer_state` | `silver.customers.customer_state` in capitals | `bronze.olist_customers.customer_state` | `customer_state` in `olist_customers_dataset.csv` |
+| Seller state | `dim_seller.seller_state` | `silver.sellers.seller_state` in capitals | `bronze.olist_sellers.seller_state` | `seller_state` in `olist_sellers_dataset.csv` |
+| Month for trends | `dim_date.year_month` | Not applicable | Not applicable | Generated by the calendar script |
+
+---
+
+## 10. Consumption Lineage: From Gold to Dashboards
+
+The Gold layer feeds both the T-SQL analytics queries (`06_analytics_queries.sql`) and the Power BI dashboards. Every dashboard figure can be traced back through the Gold tables listed below.
+
+```mermaid
+flowchart LR
+    subgraph GOLD["GOLD LAYER"]
+        fs["fact_sales"]
+        fp["fact_payments"]
+        fr["fact_reviews"]
+        dd["dim_date"]
+        dp["dim_product"]
+        dsel["dim_seller"]
+        dc["dim_customer"]
+        dos["dim_order_status"]
+        dpt["dim_payment_type"]
+    end
+
+    subgraph P1["PAGE 1: Executive Overview"]
+        v1["Revenue and orders by month"]
+        v2["Top product categories"]
+        v3["Top 10 sellers and review score"]
+        k1["Six KPI cards"]
+    end
+
+    subgraph P2["PAGE 2: Logistics"]
+        v4["Late delivery % by state"]
+        v5["Delivery days, top 10 routes"]
+        v8["Review score, late vs on time"]
+    end
+
+    subgraph P3["PAGE 3: Customer Performance"]
+        v6["Payment mix and instalments"]
+        v7["Repeat vs one time customers"]
+    end
+
+    fs --> v1
+    dd --> v1
+    fs --> v2
+    dp --> v2
+    fs --> v3
+    dsel --> v3
+    fr --> v3
+    fs --> v4
+    dc --> v4
+    dos --> v4
+    fs --> v5
+    dsel --> v5
+    dc --> v5
+    fs --> v8
+    fr --> v8
+    dos --> v8
+    fp --> v6
+    dpt --> v6
+    fs --> v7
+    dc --> v7
+    fs --> k1
+    fr --> k1
+    dc --> k1
+```
+
+### 10.1 Business question lineage
+
+| # | Business question | SQL query | Gold tables used | Dashboard visual | Page |
+|---|---|---|---|---|---|
+| 1 | Monthly revenue and orders, 2017 to 2018 | Q1 | `fact_sales`, `dim_date` | Monthly Revenue and Order Count Trend | 1 |
+| 2 | Top 10 product categories by revenue | Q2 | `fact_sales`, `dim_product` | Revenue by English Product Category Name | 1 |
+| 3 | Top 10 sellers and average review score | Q3 | `fact_sales`, `dim_seller`, `fact_reviews` | Top 10 Sellers by Revenue and Avg Review Score | 1 |
+| 4 | Late deliveries by customer state | Q4 | `fact_sales`, `dim_customer`, `dim_order_status` | Late Delivery % by Customer State | 2 |
+| 5 | Delivery days, top 10 routes | Q5 | `fact_sales`, `dim_seller`, `dim_customer`, `dim_order_status` | Avg Delivery Days: Top 10 Shipping Routes | 2 |
+| 6 | Payment mix and instalments | Q6 | `fact_payments`, `dim_payment_type` | Payment Revenue by Type, Avg Instalments, Payment Summary | 3 |
+| 7 | Repeat customer rate | Q7 | `fact_sales`, `dim_customer` | Repeat Customer Rate cards and Repeat vs One-Time donut | 3 |
+| 8 | Does late delivery hurt reviews? | Q8 | `fact_sales`, `fact_reviews`, `dim_order_status` | Avg Review Score, Late vs On-Time, and One-Star Rate cards | 2 |
+
+### 10.2 Power BI measure lineage
+
+| Measure | Built from | Gold columns |
+|---|---|---|
+| Total Revenue | Sum of item value | `fact_sales.total_item_value` |
+| Total Orders | Distinct count of orders | `fact_sales.order_id` |
+| Average Order Value | Total Revenue divided by Total Orders | `fact_sales.total_item_value`, `order_id` |
+| Late Delivery % | Late delivered orders over delivered orders | `fact_sales.is_late`, `dim_order_status.is_delivered` |
+| Average Review Score | Average rating | `fact_reviews.review_score` |
+| Avg Delivery Days (Route) | Average of days per distinct delivered order | `fact_sales.days_to_deliver`, `dim_seller.seller_state`, `dim_customer.customer_state` |
+| One-Star Rate (On-Time and Late) | Reviews scored 1 over all reviews, split by `is_late` | `fact_reviews.review_score`, `fact_sales.is_late` |
+| Total Payment Revenue | Sum of payments | `fact_payments.payment_value` |
+| Average Installments | Average of instalments | `fact_payments.payment_installments` |
+| Unique Customers | Distinct count of real people | `dim_customer.customer_unique_id` |
+| Repeat Customers and Repeat Customer Rate | People with more than one distinct order | `dim_customer.customer_unique_id`, `fact_sales.order_id` |
+| Avg Customer Lifetime Value | Spend of known customers over Unique Customers | `fact_sales.total_item_value`, `dim_customer.customer_unique_id` |
+
+Dashboard filters **Calendar Year** and **Order Status** come from `dim_date.calendar_year` and `dim_order_status.order_status`.
+
+---
+
+## 11. Audit, Logging and Quality Lineage
+
+### 11.1 Audit tables
+
+| Table | What it captures | Purpose |
+|---|---|---|
+| `etl.batch_log` | `batch_id`, `start_ts`, `end_ts`, `status` | One row per run of the master package. Status moves from `RUNNING` to `SUCCEEDED` or `FAILED`. |
+| `etl.load_log` | `batch_id`, package, table name, `rows_read`, `rows_written`, `rows_error`, timestamp | One row per table load, which supports row count reconciliation |
+| `etl.error_rows` | `batch_id`, table name, error code, error column, raw row | Keeps every rejected Silver row so nothing is lost silently |
+
+### 11.2 Logged table loads
+
+| Layer | Tables logged |
+|---|---|
+| Bronze | 9 |
+| Silver | 9 |
+| Gold dimensions | 7 |
+| Gold facts | 3 |
+| **Total** | **28** |
+
+### 11.3 Batch lineage
+
+```mermaid
+sequenceDiagram
+    participant M as 00_master.dtsx
+    participant BL as etl.batch_log
+    participant P as Child packages
+    participant LL as etl.load_log
+    participant ER as etl.error_rows
+
+    M->>BL: Create batch_id, status RUNNING
+    M->>P: Run Bronze, Silver, Gold dimensions, Gold facts (pass batch_id)
+    P->>LL: Write rows read, written and rejected for each table
+    P->>ER: Write rejected Silver rows
+    alt All steps succeeded
+        M->>BL: Set status SUCCEEDED
+    else Any step failed
+        M->>BL: Set status FAILED
+    end
+    M->>BL: Stamp end_ts
+```
+
+### 11.4 Data quality check lineage
+
+The 10 automated checks in `Tests/data_quality_checks.sql` read from the audit tables and from each layer. `Tests/data_quality_scorecard.sql` shows the same checks as a single PASS or FAIL list.
+
+| Check | Layer tested | Tables read |
+|---|---|---|
+| 1. Bronze rows equal the rows in the CSV files | Bronze and audit | `etl.load_log` |
+| 2. No duplicate `review_id` | Silver | `silver.order_reviews` |
+| 3. One row per postal code prefix | Silver | `silver.geolocation` |
+| 4. No missing business keys in dimensions | Gold | All 7 dimensions |
+| 5. Every surrogate key is unique | Gold | All 7 dimensions |
+| 6. No orphan keys in facts | Gold | 3 facts and their dimensions |
+| 7. Gold sales price equals Silver item price | Silver and Gold | `silver.order_items`, `gold.fact_sales` |
+| 8. Gold payments equal Silver payments | Silver and Gold | `silver.order_payments`, `gold.fact_payments` |
+| 9. One current row per customer | Gold | `gold.dim_customer` |
+| 10. No negative prices or delivery costs | Silver | `silver.order_items` |
+
+---
+
+## 12. Design Guarantees
+
+| Guarantee | How the lineage supports it |
+|---|---|
+| **Re-runnable** | Bronze, Silver and the Gold facts are truncated and rebuilt, and Gold dimensions use merge logic. Running the master package again gives the same counts. |
+| **Stable keys** | Dimensions are never truncated, so a surrogate key keeps the same meaning across runs. |
+| **No silent data loss** | Rejected Silver rows go to `etl.error_rows`. Unresolved Gold lookups go to the `-1` Unknown member. |
+| **Full traceability** | Every row carries a batch ID, and Bronze rows also carry the source file name. |
+| **No hard coded paths** | The CSV folder is supplied through the project parameter `p_source_folder`. |
+| **Original data untouched** | Bronze keeps the raw values. Cleaning happens only in Silver. |
+| **Consistent naming** | Lower case snake_case for all schemas, tables and columns. |
+
+---
+
+## 13. Impact Analysis
+
+Use this table to see what is affected when something upstream changes.
+
+| If this changes | These are affected | What to review |
+|---|---|---|
+| `olist_orders_dataset.csv` (new column, new date format or new status) | `bronze.olist_orders`, `silver.orders`, `dim_order_status`, `dim_customer` (valid from), all 3 facts | Silver date conversions, the `is_delivered` rule, the delivery calculations, Late Delivery % |
+| `olist_order_items_dataset.csv` | `bronze.olist_order_items`, `silver.order_items`, `fact_sales` | Price and freight conversions, Total Revenue, Average Order Value, top categories and sellers |
+| `olist_order_payments_dataset.csv` | `bronze.olist_order_payments`, `silver.order_payments`, `dim_payment_type`, `fact_payments` | Payment type mapping, Payment Share %, Average Installments |
+| `olist_order_reviews_dataset.csv` | `bronze.olist_order_reviews`, `silver.order_reviews`, `fact_reviews` | De-duplication rule, Average Review Score, One-Star Rate |
+| `olist_customers_dataset.csv` | `bronze.olist_customers`, `silver.customers`, `dim_customer`, all 3 facts | Customer history logic, Unique Customers, Repeat Customer Rate |
+| `olist_geolocation_dataset.csv` | `bronze.olist_geolocation`, `silver.geolocation`, `dim_geography`, `dim_customer`, `dim_seller` | Postal code padding, one row per prefix |
+| `olist_products_dataset.csv` or the translation file | `silver.products`, `dim_product`, `fact_sales` | English category lookup, the Unknown category, Top 10 Categories |
+| `olist_sellers_dataset.csv` | `silver.sellers`, `dim_seller`, `fact_sales` | Seller state, top sellers, delivery routes |
+| A Silver column is renamed or removed | The Gold dimension or fact that reads it, plus its Power BI measures | The source query and lookups in the Gold packages |
+| A Gold column is renamed or removed | Power BI measures, visuals and the analytics queries that use it | `06_analytics_queries.sql` and the data model in Power BI |
+| `is_delivered` or `is_late` logic | Late Delivery %, Avg Delivery Days, One-Star Rate, Q4, Q5 and Q8 | All delivery and review visuals on Page 2 |
+
+---
+
+## 14. Design Notes and Known Limitations
+
+These notes record how the current design behaves, so that nobody is surprised later.
+
+1. **Facts point to the current customer version.** `dim_customer` keeps a row for each city and state a customer has had, with `valid_from`, `valid_to` and `is_current`. The fact tables, however, look up `customer_key` using `is_current = 1`. All of a customer's orders are therefore reported under their latest city and state. This keeps counts simple, but it means a sale is not reported under the place where the customer lived at the time. Matching the version valid on the purchase date would need the lookup to use `valid_from` and `valid_to`.
+2. **Quality checks run separately.** The 10 checks are scripts in the `Tests` folder. They read the latest batch from the audit tables, but they are not a step inside the master package, so a run can be marked `SUCCEEDED` before the checks are run. Running the scorecard after each load is recommended.
+3. **`dim_date` has no source file.** It is generated by a script for 2016 to 2019. Any order outside that range would attach to the `-1` Unknown date.
+4. **Gold facts are rebuilt in full.** Facts are truncated and reloaded on every run, so no history is kept in the fact tables themselves.
+5. **Silver is rebuilt from Bronze.** Both Bronze and Silver are truncated on every run. The original CSV files are the only permanent record of the raw data.
+6. **Cancelled orders have empty delivery fields.** `days_to_deliver`, `delivery_delay_days` and `is_late` are empty for orders that were not delivered, so they are excluded from delivery measures by design.
+
+---
+
+## 15. End to End Summary
+
+| Stage | Input | Main activity | Output |
+|---|---|---|---|
+| **Source** | Olist public data | Provides the original e-commerce records | 9 CSV files |
+| **Bronze** | 9 CSV files | Truncate and fast load, keep raw values, add lineage metadata | 9 Bronze tables |
+| **Silver** | Bronze tables | Clean, de-duplicate, convert types, translate categories, route rejected rows | 9 Silver tables and rejected rows |
+| **Gold dimensions** | Silver tables and a generated calendar | Build reference tables, assign surrogate keys, keep customer history | 7 dimensions |
+| **Gold facts** | Silver tables and Gold dimensions | Resolve keys, apply Unknown fallbacks, calculate delivery measures | 3 facts |
+| **Audit** | Master and child package runs | Record batch status, row counts and rejected rows | `etl.batch_log`, `etl.load_log`, `etl.error_rows` |
+| **Quality** | Every layer | Run 10 automated checks and report PASS or FAIL | Scorecard |
+| **Consumption** | Gold dimensions and facts | Answer 8 business questions in SQL and Power BI | 3 dashboard pages |
+
+---
+
+*Lineage coverage: Source, Bronze, Silver, Gold, Consumption, including audit logging, rejected row handling and quality checks.*

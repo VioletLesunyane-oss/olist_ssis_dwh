@@ -1,422 +1,443 @@
-# Data Dictionary: Olist E-Commerce Data Warehouse (`olist_dwh`)
+# Data Dictionary: Olist E-Commerce Data Warehouse
 
-An end to end SSIS medallion pipeline on SQL Server (Bronze, Silver and Gold). This document describes every table and column in the warehouse.
+This dictionary explains every table, column and business measure in the Olist data warehouse in plain language. It is written for anyone who needs to understand the data, whether or not they work with databases.
 
-| Layer | Schema | Purpose | Tables |
-| :--- | :--- | :--- | ---: |
-| Audit | `etl` | Pipeline runs, row counts and rejected rows | 3 |
-| Bronze | `bronze` | Raw landing zone, exact copy of the CSV files | 9 |
-| Silver | `silver` | Typed, cleansed and de-duplicated data | 9 |
-| Gold | `gold` | Star schema for reporting: 7 dimensions and 3 facts | 10 |
-
-## Contents
-
-1. [ETL tracking and audit layer](#1-etl-tracking-and-audit-layer)
-2. [Bronze layer (raw landing zone)](#2-bronze-layer-raw-landing-zone)
-3. [Silver layer (cleansed and standardised)](#3-silver-layer-cleansed-and-standardised)
-4. [Gold layer (business reporting star schema)](#4-gold-layer-business-reporting-star-schema)
-5. [Loading rules and naming conventions](#5-loading-rules-and-naming-conventions)
+If you need the exact technical details of every column in the Bronze and Silver layers, such as data types and constraints, see the companion file `data_dictionary.md` in this folder. This document focuses on the **Gold layer** (the tables that reports and dashboards use) and on the **business measures** shown in the Power BI dashboards.
 
 ---
 
-## 1. ETL tracking and audit layer
+## Table of Contents
 
-> The etl schema records every pipeline run, how many rows each table loaded and any rows that were rejected, so every load is transparent and auditable. Audit tables are append only: a new batch_id is created on every run and they are never truncated.
-
-### `etl.batch_log`
-
-**Purpose:** Records each end to end run of the master pipeline (00_master.dtsx).  
-**Grain:** One row per pipeline run.  
-
-| Column | Data type | Key or constraint | Description |
-| :--- | :--- | :--- | :--- |
-| `batch_id` | INT | Primary key (identity) | Unique id created automatically at the start of every run. |
-| `start_ts` | DATETIME2 | NOT NULL, default current time | Date and time the run started. |
-| `end_ts` | DATETIME2 | NULL | Date and time the run finished. NULL while the run is still going. |
-| `status` | NVARCHAR(20) | NOT NULL, default running | Run outcome: running, succeeded or failed (enforced by a check constraint). |
-
-### `etl.load_log`
-
-**Purpose:** Records how many rows were read, written and rejected for each table loaded in each run.  
-**Grain:** One row per table per package run.  
-
-| Column | Data type | Key or constraint | Description |
-| :--- | :--- | :--- | :--- |
-| `batch_id` | INT | NOT NULL | Run that did the load. Matches etl.batch_log.batch_id. |
-| `package` | NVARCHAR(100) | NOT NULL | SSIS package that loaded the table, for example 01_bronze_load.dtsx. |
-| `table_name` | NVARCHAR(200) | NOT NULL | Target table, for example silver.orders. |
-| `rows_read` | INT | NULL | Rows read from the source file or upstream table. |
-| `rows_written` | INT | NULL | Rows inserted into the target table. |
-| `rows_error` | INT | NULL | Rows sent to etl.error_rows. |
-| `ts` | DATETIME2 | NOT NULL, default current time | When the entry was written. |
-
-### `etl.error_rows`
-
-**Purpose:** Holds rows rejected during Silver loads, so bad data is captured instead of silently dropped.  
-**Grain:** One row per rejected record.  
-
-| Column | Data type | Key or constraint | Description |
-| :--- | :--- | :--- | :--- |
-| `batch_id` | INT | NOT NULL | Run during which the row was rejected. |
-| `table_name` | NVARCHAR(200) | NOT NULL | Target table the row was meant for, for example silver.orders. |
-| `error_code` | INT | NULL | SSIS error code, or -1 for a custom rule such as a missing key. |
-| `error_column` | NVARCHAR(200) | NULL | Column, or SSIS column id, that caused the error. |
-| `raw_row` | NVARCHAR(MAX) | NULL | The rejected row as pipe delimited text. |
+1. [How to Read This Dictionary](#1-how-to-read-this-dictionary)
+2. [The Warehouse at a Glance](#2-the-warehouse-at-a-glance)
+3. [How the Tables Connect](#3-how-the-tables-connect)
+4. [Dimension Tables (The Details)](#4-dimension-tables-the-details)
+5. [Fact Tables (The Events)](#5-fact-tables-the-events)
+6. [Special Values and Rules to Know](#6-special-values-and-rules-to-know)
+7. [Business Measures Used in Power BI](#7-business-measures-used-in-power-bi)
+8. [Quick Lookup: Where Do I Find...?](#8-quick-lookup-where-do-i-find)
+9. [Earlier Layers in Brief (ETL, Bronze, Silver)](#9-earlier-layers-in-brief-etl-bronze-silver)
+10. [Data Quirks I Fixed Along the Way](#10-data-quirks-i-fixed-along-the-way)
 
 ---
 
-## 2. Bronze layer (raw landing zone)
+## 1. How to Read This Dictionary
 
-> The bronze schema holds exact copies of the nine raw Olist CSV files as text (NVARCHAR) with no cleaning. Every table is emptied and reloaded on every run, so rows are never appended twice. Source column names are kept exactly as they arrive, including the spelling mistakes in the products file.
+| Word | Meaning |
+|---|---|
+| **Table** | A grid of information, like one sheet in a spreadsheet |
+| **Column** | One kind of information in a table, such as a price or a city |
+| **Row** | One record in a table, such as one sale |
+| **Grain** | What one row in a table stands for. For example, "one row per item sold" |
+| **Key** | A unique number or code that identifies a row and lets tables link together |
+| **Dimension table** | Describes who, what, where and when |
+| **Fact table** | Records events and measurements, such as sales, payments and reviews |
 
-### Audit columns on every Bronze table
+**Data types used in this document**
 
-| Column | Data type | Description |
-| :--- | :--- | :--- |
-| `dwh_load_ts` | DATETIME2 | Time the row landed in Bronze. Set by SQL Server (default current time). |
-| `dwh_source_file` | NVARCHAR(260) | Name of the CSV file the row came from. Set by SSIS. |
-| `dwh_batch_id` | INT | Run id from etl.batch_log. Set by SSIS. |
+| Type | Meaning | Example |
+|---|---|---|
+| Text | Letters, numbers or symbols | `SP` |
+| Whole number | A number without decimals | `3` |
+| Money | A number with two decimals, in Brazilian Reais (BRL) | `129.90` |
+| Date | A calendar day | `2017-03-15` |
+| Date and time | A day with a time of day | `2017-03-15 14:32:00` |
+| Yes or No | Stored as `1` for Yes and `0` for No | `1` |
 
-### The nine Bronze tables
-
-| Table | Source CSV file | Grain | Raw columns |
-| :--- | :--- | :--- | :--- |
-| `bronze.olist_customers` | olist_customers_dataset.csv | One row per order level customer record | customer_id, customer_unique_id, customer_zip_code_prefix, customer_city, customer_state |
-| `bronze.olist_geolocation` | olist_geolocation_dataset.csv | One row per raw coordinate reading | geolocation_zip_code_prefix, geolocation_lat, geolocation_lng, geolocation_city, geolocation_state |
-| `bronze.olist_orders` | olist_orders_dataset.csv | One row per order | order_id, customer_id, order_status, order_purchase_timestamp, order_approved_at, order_delivered_carrier_date, order_delivered_customer_date, order_estimated_delivery_date |
-| `bronze.olist_order_items` | olist_order_items_dataset.csv | One row per item in an order | order_id, order_item_id, product_id, seller_id, shipping_limit_date, price, freight_value |
-| `bronze.olist_order_payments` | olist_order_payments_dataset.csv | One row per payment line | order_id, payment_sequential, payment_type, payment_installments, payment_value |
-| `bronze.olist_order_reviews` | olist_order_reviews_dataset.csv | One row per raw review | review_id, order_id, review_score, review_comment_title, review_comment_message (NVARCHAR(MAX)), review_creation_date, review_answer_timestamp |
-| `bronze.olist_products` | olist_products_dataset.csv | One row per product | product_id, product_category_name, product_name_lenght, product_description_lenght, product_photos_qty, product_weight_g, product_length_cm, product_height_cm, product_width_cm |
-| `bronze.olist_sellers` | olist_sellers_dataset.csv | One row per seller | seller_id, seller_zip_code_prefix, seller_city, seller_state |
-| `bronze.product_category_name_translation` | product_category_name_translation.csv | One row per Portuguese category | product_category_name, product_category_name_english |
-
-> Note: product_name_lenght and product_description_lenght are misspelt in the source file. They are kept as they are in Bronze and corrected to length in Silver.
+All example values are illustrations to show the format. They are not rows taken from the data.
 
 ---
 
-## 3. Silver layer (cleansed and standardised)
+## 2. The Warehouse at a Glance
 
-> The silver schema holds typed, trimmed and de-duplicated data: zip prefixes are padded to five digits, misspelt columns are fixed, product categories are translated and every date and amount has a real data type. Rows that fail a rule are sent to etl.error_rows instead of being dropped.
+The warehouse is called `olist_dwh`. It has four work areas, called schemas.
 
-### Audit columns on every Silver table
+| Area | Purpose | Tables |
+|---|---|---|
+| `etl` | The logbook: records every run, row counts and rejected rows | 3 |
+| `bronze` | Raw copies of the 9 original CSV files, untouched | 9 |
+| `silver` | The same data after cleaning and standardising | 9 |
+| `gold` | Business ready star schema used by reports | 10 (7 dimensions and 3 facts) |
 
-| Column | Data type | Description |
-| :--- | :--- | :--- |
-| `dwh_load_ts` | DATETIME2 | Time the row was loaded into Silver. Set by SQL Server (default current time). |
-| `dwh_batch_id` | INT | Run id from etl.batch_log. Set by SSIS. |
+**The Gold tables**
 
-### `silver.customers`
-
-**Grain:** One row per customer_id (one per order). The real person is customer_unique_id.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `customer_id` | NVARCHAR(50) | Primary key | Trimmed. |
-| `customer_unique_id` | NVARCHAR(50) | NOT NULL | Persistent person id across several orders. |
-| `customer_zip_code_prefix` | NVARCHAR(5) | NULL | Left padded with zeros to five characters. |
-| `customer_city` | NVARCHAR(100) | NULL | Trimmed and converted to proper case. |
-| `customer_state` | NVARCHAR(10) | NULL | Trimmed and converted to upper case, for example SP. |
-
-### `silver.sellers`
-
-**Grain:** One row per seller.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `seller_id` | NVARCHAR(50) | Primary key | Trimmed. |
-| `seller_zip_code_prefix` | NVARCHAR(5) | NULL | Left padded with zeros to five characters. |
-| `seller_city` | NVARCHAR(100) | NULL | Trimmed and converted to proper case. |
-| `seller_state` | NVARCHAR(10) | NULL | Trimmed and converted to upper case. |
-
-### `silver.geolocation`
-
-**Grain:** One row per zip code prefix, collapsed from about one million raw readings.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `geolocation_zip_code_prefix` | NVARCHAR(5) | Primary key | Five character prefix. All readings for a prefix are grouped into one row. |
-| `geolocation_lat` | DECIMAL(9,6) | NULL | Average latitude of all readings for the prefix. |
-| `geolocation_lng` | DECIMAL(9,6) | NULL | Average longitude of all readings for the prefix. |
-| `geolocation_city` | NVARCHAR(100) | NULL | Most frequent city for the prefix, in proper case. |
-| `geolocation_state` | NVARCHAR(10) | NULL | Upper case state code. |
-
-### `silver.category_translation`
-
-**Grain:** One row per Portuguese product category.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `product_category_name` | NVARCHAR(200) | Primary key | Portuguese category name. |
-| `product_category_name_english` | NVARCHAR(200) | NOT NULL | English category name. The two categories missing from the source file (pc_gamer and portateis_cozinha_e_preparadores_de_alimentos) are added during the load. |
-
-### `silver.products`
-
-**Grain:** One row per product.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `product_id` | NVARCHAR(50) | Primary key | Trimmed product id. |
-| `product_category_name` | NVARCHAR(200) | NOT NULL | Portuguese category name. Unknown when missing. |
-| `product_category_name_english` | NVARCHAR(200) | NOT NULL | English name looked up from silver.category_translation. Unknown when unmatched. |
-| `product_name_length` | INT | NULL | Renamed from product_name_lenght and cast to integer. |
-| `product_description_length` | INT | NULL | Renamed from product_description_lenght and cast to integer. |
-| `product_photos_qty` | INT | NULL | Number of photos, cast to integer. |
-| `product_weight_g` | INT | NULL | Weight in grams, cast to integer. |
-| `product_length_cm` | INT | NULL | Length in centimetres, cast to integer. |
-| `product_height_cm` | INT | NULL | Height in centimetres, cast to integer. |
-| `product_width_cm` | INT | NULL | Width in centimetres, cast to integer. |
-
-### `silver.orders`
-
-**Grain:** One row per order.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `order_id` | NVARCHAR(50) | Primary key | Trimmed order id. |
-| `customer_id` | NVARCHAR(50) | NOT NULL | Order level customer id. Joins to silver.customers. |
-| `order_status` | NVARCHAR(20) | NULL | Trimmed and converted to lower case, for example delivered or canceled. |
-| `order_purchase_ts` | DATETIME2 | NULL | Renamed from order_purchase_timestamp and cast to DATETIME2. |
-| `order_approved_at` | DATETIME2 | NULL | Cast to DATETIME2. NULL when the order was never approved. |
-| `order_delivered_carrier_date` | DATETIME2 | NULL | Cast to DATETIME2. NULL when not yet handed to the carrier. |
-| `order_delivered_customer_date` | DATETIME2 | NULL | Cast to DATETIME2. Kept NULL when the order has not been delivered. |
-| `order_estimated_delivery_date` | DATETIME2 | NULL | Cast to DATETIME2. Delivery date promised to the customer. |
-| `is_delivered` | BIT | NOT NULL | Derived flag: 1 when order_status is delivered, otherwise 0. |
-
-### `silver.order_items`
-
-**Grain:** One row per item in an order.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `order_id` | NVARCHAR(50) | Primary key (part 1) | Trimmed order id. |
-| `order_item_id` | INT | Primary key (part 2) | Item number within the order, cast to integer. |
-| `product_id` | NVARCHAR(50) | NOT NULL | Product sold. |
-| `seller_id` | NVARCHAR(50) | NOT NULL | Seller fulfilling this item. |
-| `shipping_limit_date` | DATETIME2 | NULL | Cast to DATETIME2. Seller shipping deadline. |
-| `price` | DECIMAL(10,2) | NULL | Item price, cast to DECIMAL(10,2). |
-| `freight_value` | DECIMAL(10,2) | NULL | Freight charged for the item, cast to DECIMAL(10,2). |
-| `total_item_value` | DECIMAL(10,2) | NULL | Derived: price plus freight_value. |
-
-### `silver.order_payments`
-
-**Grain:** One row per payment line of an order.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `order_id` | NVARCHAR(50) | Primary key (part 1) | Trimmed order id. |
-| `payment_sequential` | INT | Primary key (part 2) | Payment line number within the order, cast to integer. |
-| `payment_type` | NVARCHAR(30) | NOT NULL | Payment method. The value not_defined is standardised to Unknown. |
-| `payment_installments` | INT | NULL | Number of installments, cast to integer. |
-| `payment_value` | DECIMAL(10,2) | NULL | Amount paid, cast to DECIMAL(10,2). |
-
-### `silver.order_reviews`
-
-**Grain:** One row per review_id after de-duplication.  
-
-| Column | Data type | Key or constraint | Transformation rule |
-| :--- | :--- | :--- | :--- |
-| `review_id` | NVARCHAR(50) | Primary key | Duplicates are removed with ROW_NUMBER, keeping the latest review_answer_timestamp. |
-| `order_id` | NVARCHAR(50) | NOT NULL | Order reviewed. |
-| `review_score` | TINYINT | NULL | Satisfaction score from 1 to 5. |
-| `review_comment_title` | NVARCHAR(500) | NULL | Optional comment title. |
-| `review_comment_message` | NVARCHAR(MAX) | NULL | Comment text. Kept in full, including commas and line breaks. |
-| `review_creation_date` | DATETIME2 | NULL | Cast to DATETIME2. When the survey was sent. |
-| `review_answer_timestamp` | DATETIME2 | NULL | Cast to DATETIME2. When the customer answered. |
+| Table | Type | One row stands for | Answers |
+|---|---|---|---|
+| `dim_date` | Dimension | One calendar day (2016 to 2019) | When? |
+| `dim_customer` | Dimension | One version of a customer (city and state) | Who bought? |
+| `dim_seller` | Dimension | One seller | Who sold? |
+| `dim_product` | Dimension | One product | What was bought? |
+| `dim_geography` | Dimension | One postal code prefix | Where? |
+| `dim_order_status` | Dimension | One order status | What stage is the order in? |
+| `dim_payment_type` | Dimension | One payment method | How was it paid? |
+| `fact_sales` | Fact | One item purchased within an order | How much was sold and how fast was it delivered? |
+| `fact_payments` | Fact | One payment line of an order | How was it paid and in how many instalments? |
+| `fact_reviews` | Fact | One customer review | How satisfied was the customer? |
 
 ---
 
-## 4. Gold layer (business reporting star schema)
+## 3. How the Tables Connect
 
-> The gold schema is a star schema of seven dimensions and three facts. Every dimension has a row with surrogate key -1 and the value Unknown, so a fact row never holds a missing key. Every Gold table also has dwh_load_ts (DATETIME2, set by SQL Server) and dwh_batch_id (INT, set by SSIS).
+The model is a **Star Schema**: the fact tables sit in the middle and the dimension tables surround them. Each fact row carries a key that points to a row in each dimension table.
 
-### Dimensions at a glance
+<p align="center">
+  <img src="olist_dwh_star_schema.PNG" alt="Star schema of the Olist data warehouse" width="85%">
+</p>
 
-| Table | Surrogate key | Business key | Grain and special rules |
-| :--- | :--- | :--- | :--- |
-| `gold.dim_date` | date_key | full_date | One row per calendar day, 2016 to 2019, generated by a script. day_of_week runs from 1 (Monday) to 7 (Sunday). |
-| `gold.dim_geography` | geography_key | zip_code_prefix | One row per zip code prefix. Loaded before dim_customer and dim_seller. |
-| `gold.dim_customer` | customer_key | customer_unique_id | Slowly changing dimension Type 2: one row per city and state version of a customer, with valid_from, valid_to (9999-12-31 while open) and is_current. |
-| `gold.dim_product` | product_key | product_id | One row per product, with Portuguese and English category names. |
-| `gold.dim_seller` | seller_key | seller_id | One row per seller, linked to dim_geography. |
-| `gold.dim_order_status` | order_status_key | order_status | One row per order status, with an is_delivered flag. |
-| `gold.dim_payment_type` | payment_type_key | payment_type | One row per payment method: credit_card, boleto, voucher, debit_card and Unknown. |
+| Fact table | Links to | Using this column |
+|---|---|---|
+| `fact_sales` | `dim_date` | `date_key` |
+| `fact_sales` | `dim_customer` | `customer_key` |
+| `fact_sales` | `dim_product` | `product_key` |
+| `fact_sales` | `dim_seller` | `seller_key` |
+| `fact_sales` | `dim_order_status` | `order_status_key` |
+| `fact_payments` | `dim_date` | `date_key` |
+| `fact_payments` | `dim_customer` | `customer_key` |
+| `fact_payments` | `dim_payment_type` | `payment_type_key` |
+| `fact_reviews` | `dim_date` | `date_key` |
+| `fact_reviews` | `dim_customer` | `customer_key` |
+| `dim_customer` | `dim_geography` | `geography_key` |
+| `dim_seller` | `dim_geography` | `geography_key` |
 
-### `gold.dim_date`
+`order_id` is also stored in all three fact tables. It is not a link to a dimension. It simply identifies the order and is used to connect reviews and payments to sales when needed (see [section 6](#6-special-values-and-rules-to-know)).
 
-**Grain:** One row per calendar day.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `date_key` | INT | Primary key (identity) | Surrogate key. -1 is the Unknown row (1900-01-01). | Generated |
-| `full_date` | DATE | Unique, NOT NULL | Business key: the calendar date. | Generated by script |
-| `calendar_year` | SMALLINT | NOT NULL | Year, for example 2017. | Derived from full_date |
-| `calendar_quarter` | TINYINT | NOT NULL | Quarter, 1 to 4. | Derived from full_date |
-| `calendar_month` | TINYINT | NOT NULL | Month number, 1 to 12. | Derived from full_date |
-| `month_name` | NVARCHAR(20) | NOT NULL | Month name, for example March. | Derived from full_date |
-| `year_month` | NVARCHAR(7) | NOT NULL | Year and month, for example 2017-03. Used for monthly trends. | Derived from full_date |
-| `day_of_month` | TINYINT | NOT NULL | Day of the month, 1 to 31. | Derived from full_date |
-| `day_of_week` | TINYINT | NOT NULL | 1 is Monday, 7 is Sunday. | Derived from full_date |
-| `day_name` | NVARCHAR(20) | NOT NULL | Day name, for example Monday. | Derived from full_date |
-| `is_weekend` | BIT | NOT NULL | 1 for Saturday and Sunday. | Derived from full_date |
-
-### `gold.dim_geography`
-
-**Grain:** One row per zip code prefix.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `geography_key` | INT | Primary key (identity) | Surrogate key. -1 is the Unknown row. | Generated |
-| `zip_code_prefix` | NVARCHAR(10) | Unique, NOT NULL | Business key: five character zip prefix. | silver.geolocation.geolocation_zip_code_prefix |
-| `latitude` | DECIMAL(9,6) | NULL | Average latitude for the prefix. | silver.geolocation.geolocation_lat |
-| `longitude` | DECIMAL(9,6) | NULL | Average longitude for the prefix. | silver.geolocation.geolocation_lng |
-| `city` | NVARCHAR(100) | NULL | Most frequent city for the prefix. | silver.geolocation.geolocation_city |
-| `state` | NVARCHAR(10) | NULL | Upper case state code. | silver.geolocation.geolocation_state |
-
-### `gold.dim_customer`
-
-**Grain:** One row per customer_unique_id per city and state version.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `customer_key` | INT | Primary key (identity) | Surrogate key. -1 is the Unknown row. | Generated |
-| `customer_unique_id` | NVARCHAR(50) | NOT NULL | Business key: the real person id, not customer_id. | silver.customers.customer_unique_id |
-| `geography_key` | INT | Foreign key to dim_geography | Zip prefix of this version. -1 when not found. | Lookup of silver.customers.customer_zip_code_prefix |
-| `customer_city` | NVARCHAR(100) | NULL | City for this version. Tracked by the SCD Type 2 rule. | silver.customers.customer_city |
-| `customer_state` | NVARCHAR(10) | NULL | State for this version. Tracked by the SCD Type 2 rule. | silver.customers.customer_state |
-| `valid_from` | DATETIME2 | NOT NULL | Purchase time of the first order seen in this city and state. | silver.orders.order_purchase_ts |
-| `valid_to` | DATETIME2 | NOT NULL, default 9999-12-31 | End of the version. 9999-12-31 means the version is still open. | Derived: start of the next version |
-| `is_current` | BIT | NOT NULL | 1 for the latest version of the customer, otherwise 0. | Derived |
-
-### `gold.dim_product`
-
-**Grain:** One row per product.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `product_key` | INT | Primary key (identity) | Surrogate key. -1 is the Unknown row. | Generated |
-| `product_id` | NVARCHAR(50) | Unique, NOT NULL | Business key. | silver.products.product_id |
-| `product_category_name` | NVARCHAR(200) | NOT NULL | Portuguese category. Unknown when missing. | silver.products.product_category_name |
-| `product_category_name_english` | NVARCHAR(200) | NOT NULL | English category. Unknown when missing. | silver.products.product_category_name_english |
-| `product_name_length` | INT | NULL | Length of the product name. | silver.products.product_name_length |
-| `product_description_length` | INT | NULL | Length of the product description. | silver.products.product_description_length |
-| `product_photos_qty` | INT | NULL | Number of photos. | silver.products.product_photos_qty |
-| `product_weight_g` | INT | NULL | Weight in grams. | silver.products.product_weight_g |
-| `product_length_cm` | INT | NULL | Length in centimetres. | silver.products.product_length_cm |
-| `product_height_cm` | INT | NULL | Height in centimetres. | silver.products.product_height_cm |
-| `product_width_cm` | INT | NULL | Width in centimetres. | silver.products.product_width_cm |
-
-### `gold.dim_seller`
-
-**Grain:** One row per seller.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `seller_key` | INT | Primary key (identity) | Surrogate key. -1 is the Unknown row. | Generated |
-| `seller_id` | NVARCHAR(50) | Unique, NOT NULL | Business key. | silver.sellers.seller_id |
-| `geography_key` | INT | Foreign key to dim_geography | Zip prefix of the seller. -1 when not found. | Lookup of silver.sellers.seller_zip_code_prefix |
-| `seller_city` | NVARCHAR(100) | NULL | Seller city. | silver.sellers.seller_city |
-| `seller_state` | NVARCHAR(10) | NULL | Seller state. | silver.sellers.seller_state |
-
-### `gold.dim_order_status`
-
-**Grain:** One row per order status.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `order_status_key` | INT | Primary key (identity) | Surrogate key. -1 is the Unknown row. | Generated |
-| `order_status` | NVARCHAR(20) | Unique, NOT NULL | Business key: lower case status such as delivered, shipped or canceled. | silver.orders.order_status |
-| `is_delivered` | BIT | NOT NULL | 1 when the status is delivered, otherwise 0. | silver.orders.is_delivered |
-
-### `gold.dim_payment_type`
-
-**Grain:** One row per payment method.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `payment_type_key` | INT | Primary key (identity) | Surrogate key. -1 is the Unknown row. | Generated |
-| `payment_type` | NVARCHAR(30) | Unique, NOT NULL | Business key: credit_card, boleto, voucher, debit_card or Unknown. | silver.order_payments.payment_type |
-
-### `gold.fact_sales`
-
-**Grain:** One row per item purchased within an order.  
-**Primary key:** order_id and order_item_id together.  
-**Important:** payment_value is deliberately not stored here. An order can have several items and several payments, so joining them would double count. Payments have their own fact table.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `order_id` | NVARCHAR(50) | Primary key (part 1) | Order identifier (degenerate dimension). | silver.order_items.order_id |
-| `order_item_id` | INT | Primary key (part 2) | Item number within the order. | silver.order_items.order_item_id |
-| `date_key` | INT | Foreign key to dim_date | Order purchase date. -1 if missing. | Lookup of silver.orders.order_purchase_ts (date part) |
-| `customer_key` | INT | Foreign key to dim_customer | Customer version valid at the time of purchase. -1 if missing. | Lookup of customer_unique_id and order_purchase_ts against valid_from and valid_to |
-| `product_key` | INT | Foreign key to dim_product | Product purchased. -1 if missing. | Lookup of silver.order_items.product_id |
-| `seller_key` | INT | Foreign key to dim_seller | Seller fulfilling this item. -1 if missing. | Lookup of silver.order_items.seller_id |
-| `order_status_key` | INT | Foreign key to dim_order_status | Status of the order. -1 if missing. | Lookup of silver.orders.order_status |
-| `price` | DECIMAL(10,2) | NULL | Item price in BRL. | silver.order_items.price |
-| `freight_value` | DECIMAL(10,2) | NULL | Shipping charged for the item in BRL. | silver.order_items.freight_value |
-| `total_item_value` | DECIMAL(10,2) | NULL | Price plus freight_value. | silver.order_items.total_item_value |
-| `order_purchase_ts` | DATETIME2 | NULL | Purchase time, kept for the delivery calculations. | silver.orders.order_purchase_ts |
-| `order_delivered_customer_date` | DATETIME2 | NULL | Delivery time. NULL when not delivered. | silver.orders.order_delivered_customer_date |
-| `order_estimated_delivery_date` | DATETIME2 | NULL | Promised delivery date. | silver.orders.order_estimated_delivery_date |
-| `days_to_deliver` | INT | NULL | Days from purchase to delivery. NULL when not delivered. | Derived: DATEDIFF(day, purchase, delivered) |
-| `delivery_delay_days` | INT | NULL | Days against the promised date: negative is early, positive is late. NULL when not delivered. | Derived: DATEDIFF(day, estimated, delivered) |
-| `is_late` | BIT | NULL | 1 if delivered after the promised date, 0 if on time, NULL when not delivered. | Derived: delivery_delay_days above 0 |
-
-### `gold.fact_payments`
-
-**Grain:** One row per payment line of an order.  
-**Primary key:** order_id and payment_sequential together.  
-**Important:** Never join this fact directly to fact_sales on order_id. Aggregate each fact separately.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `order_id` | NVARCHAR(50) | Primary key (part 1) | Order identifier. | silver.order_payments.order_id |
-| `payment_sequential` | INT | Primary key (part 2) | Payment line number when several methods are used. | silver.order_payments.payment_sequential |
-| `date_key` | INT | Foreign key to dim_date | Order purchase date. -1 if missing. | Lookup of silver.orders.order_purchase_ts (date part) |
-| `customer_key` | INT | Foreign key to dim_customer | Customer version valid at the time of purchase. -1 if missing. | Lookup of customer_unique_id and order_purchase_ts |
-| `payment_type_key` | INT | Foreign key to dim_payment_type | Payment method used. -1 if missing. | Lookup of silver.order_payments.payment_type |
-| `payment_installments` | INT | NULL | Number of installments chosen. | silver.order_payments.payment_installments |
-| `payment_value` | DECIMAL(10,2) | NULL | Amount paid in BRL. | silver.order_payments.payment_value |
-
-### `gold.fact_reviews`
-
-**Grain:** One row per customer review.  
-**Primary key:** review_id.  
-**Important:** Reviews belong to an order, not to an item. To link a review to a seller, go through the distinct order_id and seller_key pairs in fact_sales. Never join reviews straight onto item rows.  
-
-| Column | Data type | Key or constraint | Description | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `review_id` | NVARCHAR(50) | Primary key | Review identifier. | silver.order_reviews.review_id |
-| `order_id` | NVARCHAR(50) | NOT NULL | Order being reviewed (degenerate dimension). | silver.order_reviews.order_id |
-| `date_key` | INT | Foreign key to dim_date | Date the review survey was sent. -1 if missing. | Lookup of silver.order_reviews.review_creation_date (date part) |
-| `customer_key` | INT | Foreign key to dim_customer | Customer who placed the reviewed order. -1 if missing. | Lookup through silver.orders.customer_id |
-| `review_score` | TINYINT | NULL | Satisfaction rating from 1 (worst) to 5 (best). | silver.order_reviews.review_score |
-| `review_creation_date` | DATETIME2 | NULL | When the survey was sent. | silver.order_reviews.review_creation_date |
-| `review_answer_timestamp` | DATETIME2 | NULL | When the customer answered. | silver.order_reviews.review_answer_timestamp |
+Every Gold table also carries two housekeeping columns, `dwh_load_ts` (when the row was loaded) and `dwh_batch_id` (which pipeline run loaded it). They are explained in [section 6](#6-special-values-and-rules-to-know) and are not repeated in each table below.
 
 ---
 
-## 5. Loading rules and naming conventions
+## 4. Dimension Tables (The Details)
 
-### How each layer is loaded
+### 4.1 `gold.dim_date`
 
-| Layer | Load rule |
-| :--- | :--- |
-| `etl (audit)` | Append only. A new batch_id is created on every run. Never truncated. |
-| `bronze` | Truncate and reload on every run. Never append. |
-| `silver` | Truncate and reload from Bronze on every run. Rows that fail a rule go to etl.error_rows. |
-| `gold dimensions` | MERGE on the business key, so surrogate keys stay the same across runs. Never truncated. The -1 Unknown row is inserted only if it is missing. dim_date inserts only dates that do not exist yet. |
-| `gold dim_customer` | SCD Type 2 using a MERGE. A re-run with no source change creates no new version. |
-| `gold facts` | Truncate and reload on every run, after all dimensions are loaded. Never append. |
+**What it describes:** every calendar day from 2016 to 2019, so any sale, payment or review can be grouped by day, month, quarter or year.
+**One row stands for:** one calendar day.
 
-### Naming conventions
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `date_key` | Whole number | Unique number for the day. `-1` is the Unknown row. | `412` |
+| `full_date` | Date | The calendar date | `2017-03-15` |
+| `calendar_year` | Whole number | The year | `2017` |
+| `calendar_quarter` | Whole number | The quarter of the year, 1 to 4 | `1` |
+| `calendar_month` | Whole number | The month number, 1 to 12 | `3` |
+| `month_name` | Text | The name of the month | `March` |
+| `year_month` | Text | Year and month together, used for monthly trends | `2017-03` |
+| `day_of_month` | Whole number | The day of the month, 1 to 31 | `15` |
+| `day_of_week` | Whole number | Day of the week: 1 is Monday and 7 is Sunday | `3` |
+| `day_name` | Text | The name of the day | `Wednesday` |
+| `is_weekend` | Yes or No | `1` for Saturday and Sunday, otherwise `0` | `0` |
 
-| Object | Convention | Example |
-| :--- | :--- | :--- |
-| `All names` | Lower case snake_case | `order_purchase_ts` |
-| `Bronze tables` | bronze.source_name | `bronze.olist_orders` |
-| `Silver tables` | silver.entity | `silver.orders` |
-| `Dimensions and facts` | gold.dim_name and gold.fact_name | `gold.dim_customer` |
-| `Surrogate keys` | dimension_key, INT identity | `customer_key` |
-| `Audit columns` | Prefix dwh_ | `dwh_load_ts, dwh_batch_id` |
-| `Constraints` | pk_, fk_, uq_ and df_ prefixes | `pk_dim_customer, fk_fact_sales_dim_date` |
+### 4.2 `gold.dim_customer`
+
+**What it describes:** the people who bought. Olist gives a customer a new ID for every order, so this table uses the customer's permanent ID (`customer_unique_id`) to recognise the same person across orders.
+**One row stands for:** one version of a customer. If a customer moves to a new city or state, a new row is added and the old row is kept as history. This is called a *Slowly Changing Dimension Type 2*.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `customer_key` | Whole number | Unique number for this version of the customer. `-1` is the Unknown row. | `5021` |
+| `customer_unique_id` | Text | The permanent ID of the real person. Use this to count real customers. | `861eff4711a5...` |
+| `geography_key` | Whole number | Link to the customer's postal code in `dim_geography`. `-1` if not found. | `1187` |
+| `customer_city` | Text | City for this version of the customer | `Sao Paulo` |
+| `customer_state` | Text | Two letter state code for this version | `SP` |
+| `valid_from` | Date and time | When this version began (the purchase time of the first order seen at this city and state) | `2017-03-15 14:32:00` |
+| `valid_to` | Date and time | When this version ended. `9999-12-31` means it is still the current one. | `9999-12-31 00:00:00` |
+| `is_current` | Yes or No | `1` for the latest version of the customer, otherwise `0` | `1` |
+
+### 4.3 `gold.dim_seller`
+
+**What it describes:** the shops that sell on Olist.
+**One row stands for:** one seller.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `seller_key` | Whole number | Unique number for the seller. `-1` is the Unknown row. | `87` |
+| `seller_id` | Text | The seller's original ID from Olist | `4869f7a5dfa2...` |
+| `geography_key` | Whole number | Link to the seller's postal code in `dim_geography`. `-1` if not found. | `903` |
+| `seller_city` | Text | The seller's city | `Campinas` |
+| `seller_state` | Text | The seller's two letter state code | `SP` |
+
+### 4.4 `gold.dim_product`
+
+**What it describes:** the products sold, including a category name in English.
+**One row stands for:** one product.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `product_key` | Whole number | Unique number for the product. `-1` is the Unknown row. | `2304` |
+| `product_id` | Text | The product's original ID from Olist | `1e9e8ef04dbc...` |
+| `product_category_name` | Text | Category in Portuguese. `Unknown` when missing. | `beleza_saude` |
+| `product_category_name_english` | Text | Category in English. `Unknown` when missing. | `health_beauty` |
+| `product_name_length` | Whole number | Number of characters in the product name | `40` |
+| `product_description_length` | Whole number | Number of characters in the product description | `287` |
+| `product_photos_qty` | Whole number | Number of photos on the listing | `1` |
+| `product_weight_g` | Whole number | Weight in grams | `225` |
+| `product_length_cm` | Whole number | Length in centimetres | `16` |
+| `product_height_cm` | Whole number | Height in centimetres | `10` |
+| `product_width_cm` | Whole number | Width in centimetres | `14` |
+
+### 4.5 `gold.dim_geography`
+
+**What it describes:** locations in Brazil, identified by the first five digits of the postal code.
+**One row stands for:** one postal code prefix. The original data held about a million repeated coordinate readings. I reduced them to one average position per prefix.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `geography_key` | Whole number | Unique number for the location. `-1` is the Unknown row. | `1187` |
+| `zip_code_prefix` | Text | The five digit postal code prefix, with the leading zero kept | `01046` |
+| `latitude` | Decimal | Average latitude of all readings for the prefix | `-23.545621` |
+| `longitude` | Decimal | Average longitude of all readings for the prefix | `-46.639292` |
+| `city` | Text | The most common city name for the prefix | `Sao Paulo` |
+| `state` | Text | The two letter state code, in capitals | `SP` |
+
+### 4.6 `gold.dim_order_status`
+
+**What it describes:** the stage an order has reached.
+**One row stands for:** one order status.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `order_status_key` | Whole number | Unique number for the status. `-1` is the Unknown row. | `4` |
+| `order_status` | Text | The status name in lower case, such as `delivered`, `shipped`, `canceled`, `approved`, `created`, `invoiced`, `processing` or `unavailable` | `delivered` |
+| `is_delivered` | Yes or No | `1` when the status is `delivered`, otherwise `0` | `1` |
+
+### 4.7 `gold.dim_payment_type`
+
+**What it describes:** the ways a customer can pay.
+**One row stands for:** one payment method.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `payment_type_key` | Whole number | Unique number for the method. `-1` is the Unknown row. | `1` |
+| `payment_type` | Text | The method: `credit_card`, `boleto` (a Brazilian bank slip), `voucher`, `debit_card` or `Unknown` | `credit_card` |
+
+---
+
+## 5. Fact Tables (The Events)
+
+### 5.1 `gold.fact_sales`
+
+**What it records:** every item sold, with its money values and its delivery performance.
+**One row stands for:** one item purchased within an order. An order with three items has three rows.
+**Identified by:** `order_id` together with `order_item_id`.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `order_id` | Text | The order this item belongs to | `e481f51cbdc5...` |
+| `order_item_id` | Whole number | The item's number within the order (1, 2, 3 and so on) | `1` |
+| `date_key` | Whole number | Link to `dim_date` for the purchase day. `-1` if missing. | `412` |
+| `customer_key` | Whole number | Link to `dim_customer`. It points to the customer's current version, meaning the latest city and state on record. `-1` if missing. | `5021` |
+| `product_key` | Whole number | Link to `dim_product`. `-1` if missing. | `2304` |
+| `seller_key` | Whole number | Link to `dim_seller`. `-1` if missing. | `87` |
+| `order_status_key` | Whole number | Link to `dim_order_status`. `-1` if missing. | `4` |
+| `price` | Money | The price of the item | `129.90` |
+| `freight_value` | Money | The delivery cost charged for the item | `12.00` |
+| `total_item_value` | Money | `price` plus `freight_value` | `141.90` |
+| `order_purchase_ts` | Date and time | When the customer placed the order | `2017-03-15 14:32:00` |
+| `order_delivered_customer_date` | Date and time | When the order reached the customer. Empty if it was not delivered. | `2017-03-22 10:05:00` |
+| `order_estimated_delivery_date` | Date and time | The delivery date promised to the customer | `2017-03-30 00:00:00` |
+| `days_to_deliver` | Whole number | Days from purchase to delivery. Empty if not delivered. | `7` |
+| `delivery_delay_days` | Whole number | Days compared with the promise. Negative means early and positive means late. Empty if not delivered. | `-8` |
+| `is_late` | Yes or No | `1` if delivered after the promised date, `0` if on time. Empty if not delivered. | `0` |
+
+### 5.2 `gold.fact_payments`
+
+**What it records:** how each order was paid for.
+**One row stands for:** one payment line. An order paid with two methods has two rows.
+**Identified by:** `order_id` together with `payment_sequential`.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `order_id` | Text | The order that was paid for | `e481f51cbdc5...` |
+| `payment_sequential` | Whole number | The number of the payment line when several methods are used (1, 2, 3 and so on) | `1` |
+| `date_key` | Whole number | Link to `dim_date` for the purchase day. `-1` if missing. | `412` |
+| `customer_key` | Whole number | Link to `dim_customer`. `-1` if missing. | `5021` |
+| `payment_type_key` | Whole number | Link to `dim_payment_type`. `-1` if missing. | `1` |
+| `payment_installments` | Whole number | How many instalments the customer chose | `3` |
+| `payment_value` | Money | The amount paid | `141.90` |
+
+### 5.3 `gold.fact_reviews`
+
+**What it records:** how satisfied customers were.
+**One row stands for:** one customer review. A review belongs to an order, not to a single item.
+**Identified by:** `review_id`.
+
+| Column | Type | What it means | Example |
+|---|---|---|---|
+| `review_id` | Text | Unique ID of the review | `7bc2406110b9...` |
+| `order_id` | Text | The order that was reviewed | `e481f51cbdc5...` |
+| `date_key` | Whole number | Link to `dim_date` for the day the survey was sent. `-1` if missing. | `430` |
+| `customer_key` | Whole number | Link to `dim_customer` for the customer who placed the order. `-1` if missing. | `5021` |
+| `review_score` | Whole number | The rating from 1 (worst) to 5 (best) | `5` |
+| `review_creation_date` | Date and time | When the satisfaction survey was sent | `2017-03-23 00:00:00` |
+| `review_answer_timestamp` | Date and time | When the customer answered | `2017-03-24 09:12:00` |
+
+---
+
+## 6. Special Values and Rules to Know
+
+**The "Unknown" safety net (`-1`)**
+Every dimension table has one special row numbered `-1` and labelled `Unknown`. When a detail is missing, the record is attached to this row instead of being dropped. Reports never break and nothing is lost. When counting real customers, sellers or products, exclude `-1`.
+
+**Empty values (NULL)**
+An empty delivery date, `days_to_deliver`, `delivery_delay_days` or `is_late` does not mean an error. It means the order was never delivered, for example because it was cancelled. These orders must be left out of delivery performance measures.
+
+**The date `9999-12-31`**
+In `dim_customer`, `valid_to = 9999-12-31` is a placeholder for "no end date yet". It marks the customer's current version.
+
+**What counts as late**
+An order is late (`is_late = 1`) when it was delivered after the estimated delivery date, which means `delivery_delay_days` is above 0.
+
+**Why `fact_sales` has no payment amount**
+One order can have several items and several payments. Joining them would count the same money more than once. Payments therefore live in their own table, `fact_payments`. Always add up each fact table on its own and never join `fact_sales` and `fact_payments` directly on `order_id`.
+
+**Reviews belong to orders, not items**
+To link a review to a seller, go through the distinct pairs of `order_id` and `seller_key` in `fact_sales`. Joining reviews straight onto item rows would repeat each review once per item.
+
+**Counting orders versus items**
+`fact_sales` has one row per item, so counting rows counts items. To count orders, count distinct `order_id` values.
+
+**Which customer version a fact row points to**
+`dim_customer` keeps a row for each city and state a customer has had. All three fact tables link to the customer's **current** version (`is_current = 1`), not the version that was valid on the purchase date. This means a customer's orders are all reported under their latest city and state. To report a sale by the place where the customer lived at the time, use `valid_from` and `valid_to` in `dim_customer` to find the matching version.
+
+**Counting real customers**
+`customer_key` changes when a customer moves, and Olist gives a new ID per order. To count real people, count distinct `customer_unique_id`.
+
+**Housekeeping columns**
+Every Gold table has `dwh_load_ts` (the date and time the row was loaded, set by SQL Server) and `dwh_batch_id` (the number of the pipeline run that loaded it, which matches `etl.batch_log`). They exist for traceability and are not used in reports.
+
+---
+
+## 7. Business Measures Used in Power BI
+
+These are the calculated figures shown on the dashboards. Names match the dashboard labels. The calculation column explains each one in words. The exact formulas are in the project's DAX code.
+
+### 7.1 Executive Overview page
+
+| Measure | Plain meaning | How it is calculated | Source |
+|---|---|---|---|
+| **Total Revenue** | All money earned from items sold, including delivery charges | Sum of `total_item_value` | `fact_sales` |
+| **Total Orders** | The number of different orders placed | Count of distinct `order_id` | `fact_sales` |
+| **Average Order Value** | The average amount spent per order | Total Revenue divided by Total Orders | `fact_sales` |
+| **Late Delivery %** | The share of delivered orders that arrived after the promised date | Late delivered orders divided by all delivered orders (orders with a delivery date) | `fact_sales` |
+| **Average Review Score** | The average star rating customers gave | Average of `review_score` | `fact_reviews` |
+| **Repeat Customer Rate** | The share of customers who bought more than once | Customers with more than one order divided by all unique customers | `fact_sales`, `dim_customer` |
+| **Seller_Avg_Review_Score** | The average rating for the orders of one seller | Average `review_score` for the orders that include the seller | `fact_reviews`, `fact_sales` |
+
+### 7.2 Logistics page
+
+| Measure | Plain meaning | How it is calculated | Source |
+|---|---|---|---|
+| **Late Delivery % (by state)** | How often orders arrive late in each customer state | Late delivered orders divided by delivered orders, for each `customer_state` | `fact_sales`, `dim_customer` |
+| **Shipping Route** | A label for the journey from seller to customer, such as `SP -> RJ` | Seller state and customer state joined together as text. Orders with an Unknown seller or customer are left blank. | `dim_seller`, `dim_customer` |
+| **Route Orders** | How busy a route is | Count of distinct delivered orders on the route. Used to pick the top 10 routes. | `fact_sales` |
+| **Avg Delivery Days (Route)** | How long delivery takes on a route | Average of `days_to_deliver` per distinct delivered order on the route | `fact_sales` |
+| **Delivery Timeliness** | Whether an order was `On Time Delivery` or `Late Delivery` | Based on `is_late` for delivered orders | `fact_sales` |
+| **Avg Review Score (Late vs On-Time)** | How delivery timing affects satisfaction | Average `review_score` for late orders and for on-time orders | `fact_reviews`, `fact_sales` |
+| **One-Star Rate (On-Time)** | The share of unhappy reviews when delivery was on time | Reviews scored 1 divided by all reviews, for on-time delivered orders | `fact_reviews`, `fact_sales` |
+| **One-Star Rate (Late)** | The share of unhappy reviews when delivery was late | Reviews scored 1 divided by all reviews, for late delivered orders | `fact_reviews`, `fact_sales` |
+
+### 7.3 Customer Performance page
+
+| Measure | Plain meaning | How it is calculated | Source |
+|---|---|---|---|
+| **Total Payment Revenue** | All money paid by customers, by payment method | Sum of `payment_value` | `fact_payments` |
+| **Payment Share %** | How much of all payments each method makes up | Payment value of the method divided by total payment value | `fact_payments` |
+| **Average Installments** | The typical number of instalments chosen | Average of `payment_installments` | `fact_payments` |
+| **Unique Customers** | The number of real people who bought | Count of distinct `customer_unique_id`, excluding Unknown | `dim_customer`, `fact_sales` |
+| **Repeat Customers** | People who placed more than one order | Count of `customer_unique_id` with more than one distinct order | `fact_sales`, `dim_customer` |
+| **One-Time Customers** | People who bought only once | Unique Customers minus Repeat Customers | `fact_sales`, `dim_customer` |
+| **Avg Customer Lifetime Value** | The average total spend per customer | Total spend of known customers divided by Unique Customers | `fact_sales`, `dim_customer` |
+
+### 7.4 Dashboard filters
+
+| Filter | What it does | Based on |
+|---|---|---|
+| **Calendar Year** | Limits every page to one or more years (2016 to 2019) | `dim_date.calendar_year` |
+| **Order Status** | Limits every page to one or more order stages | `dim_order_status.order_status` |
+
+---
+
+## 8. Quick Lookup: Where Do I Find...?
+
+| I want to know | Table | Column or measure |
+|---|---|---|
+| How much was sold in a month | `fact_sales` and `dim_date` | `total_item_value` by `year_month` |
+| The best selling categories | `fact_sales` and `dim_product` | `total_item_value` by `product_category_name_english` |
+| A seller's location | `dim_seller` | `seller_city`, `seller_state` |
+| Which orders were late | `fact_sales` | `is_late` |
+| How long delivery took | `fact_sales` | `days_to_deliver` |
+| How much later than promised | `fact_sales` | `delivery_delay_days` |
+| How customers paid | `fact_payments` and `dim_payment_type` | `payment_type`, `payment_value` |
+| How many instalments were chosen | `fact_payments` | `payment_installments` |
+| Customer satisfaction | `fact_reviews` | `review_score` |
+| Where a customer lives | `dim_customer` | `customer_city`, `customer_state` |
+| A customer's earlier addresses | `dim_customer` | rows with the same `customer_unique_id` and different `valid_from` |
+| Whether an order was delivered | `dim_order_status` | `is_delivered` |
+| Day of the week of an order | `dim_date` | `day_name`, `is_weekend` |
+
+---
+
+## 9. Earlier Layers in Brief (ETL, Bronze, Silver)
+
+For column by column details, see `data_dictionary.md`.
+
+### 9.1 ETL logbook (`etl` schema)
+
+| Table | What it holds | One row stands for |
+|---|---|---|
+| `etl.batch_log` | Start time, end time and status (`running`, `succeeded` or `failed`) of each pipeline run | One pipeline run |
+| `etl.load_log` | Rows read, rows written and rows rejected for each table loaded | One table in one run |
+| `etl.error_rows` | A copy of every row that could not be understood, with the reason | One rejected row |
+
+The logbook is never emptied. A new batch number is created each run.
+
+### 9.2 Bronze layer (raw copies)
+
+Every Bronze table is an exact copy of a source file. All columns are stored as text. Three columns are added to each row: when it was loaded, which file it came from and which run loaded it. The tables are emptied and reloaded on every run.
+
+| Bronze table | Source file | Contents |
+|---|---|---|
+| `bronze.olist_customers` | `olist_customers_dataset.csv` | Customer records, one per order |
+| `bronze.olist_geolocation` | `olist_geolocation_dataset.csv` | Raw coordinate readings |
+| `bronze.olist_orders` | `olist_orders_dataset.csv` | Orders and their dates |
+| `bronze.olist_order_items` | `olist_order_items_dataset.csv` | Items within orders |
+| `bronze.olist_order_payments` | `olist_order_payments_dataset.csv` | Payments |
+| `bronze.olist_order_reviews` | `olist_order_reviews_dataset.csv` | Customer reviews |
+| `bronze.olist_products` | `olist_products_dataset.csv` | Products |
+| `bronze.olist_sellers` | `olist_sellers_dataset.csv` | Sellers |
+| `bronze.product_category_name_translation` | `product_category_name_translation.csv` | Portuguese to English category names |
+
+### 9.3 Silver layer (cleaned data)
+
+Silver tables hold the same information after cleaning. Text is trimmed, numbers and dates have real types, and bad rows are sent to `etl.error_rows`.
+
+| Silver table | What was done |
+|---|---|
+| `silver.customers` | Postal codes padded to 5 digits, city names tidied, state codes in capitals |
+| `silver.sellers` | Same tidying as customers |
+| `silver.geolocation` | About a million readings reduced to one average position per postal code |
+| `silver.orders` | Dates converted from text, a delivered flag added, empty delivery dates kept for cancelled orders |
+| `silver.order_items` | Numbers converted, `total_item_value` calculated as price plus delivery cost |
+| `silver.order_payments` | Numbers converted |
+| `silver.order_reviews` | Duplicate reviews removed, keeping the most recent |
+| `silver.products` | Misspelt columns corrected, English category added, missing categories marked `Unknown` |
+| `silver.category_translation` | Two missing translations added: `pc_gamer` and `kitchen_portables_and_food_preparators` |
+
+---
+
+## 10. Data Quirks I Fixed Along the Way
+
+| The quirk in the raw data | Where I fixed it | The fix |
+|---|---|---|
+| Postal codes lost their leading zero, for example `1046` | Silver | Padded to five digits: `01046` |
+| Inconsistent city capitalisation and extra spaces | Silver | Trimmed and standardised |
+| State codes in mixed case | Silver | Converted to capitals |
+| Around one million repeated location readings | Silver | One average position per postal code |
+| The same review appearing more than once | Silver | Kept only the latest version |
+| Misspelt column names (`lenght`) | Silver | Renamed to `length` |
+| Two product categories with no English name | Silver | Translations added by hand |
+| Products with no category | Silver | Labelled `Unknown` |
+| Dates and numbers stored as text | Silver | Converted to real dates and numbers |
+| Cancelled orders have no delivery date | Silver and Gold | Left empty on purpose and excluded from delivery measures |
+| Customers get a new ID with every order | Gold | Real people tracked with `customer_unique_id` |
+| Customers who move house | Gold | History kept with `valid_from`, `valid_to` and `is_current` |
+| Missing details such as an unknown seller | Gold | Attached to the `-1` Unknown row |

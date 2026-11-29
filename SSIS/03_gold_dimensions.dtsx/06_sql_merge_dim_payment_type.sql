@@ -1,3 +1,7 @@
+-- ========================================
+-- SQL_merge_dim_payment_type
+-- ========================================
+
 DECLARE @batch_id INT = ?;
 
 MERGE [gold].[dim_payment_type] AS target
@@ -10,6 +14,7 @@ ON target.[payment_type] = source.[payment_type]
 WHEN NOT MATCHED BY TARGET THEN
     INSERT ([payment_type], [dwh_batch_id])
     VALUES (source.[payment_type], @batch_id);
+
 
 --Parameter Mapping
 

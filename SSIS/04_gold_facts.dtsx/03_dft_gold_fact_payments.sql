@@ -5,7 +5,7 @@
                 -- 04. Row Count
                     -- 05. OLE DB Destination
 
--- 01. FROM: silver_order_payments
+-- 01. OLE DB Source: silver_order_payments
 SELECT 
     p.[order_id],
     p.[payment_sequential],
@@ -56,11 +56,35 @@ columns:
 
 
 
--- 03. gold_fact_sales_matadata
+-- 03. Derived Columns: gold_fact_sales_matadata
+Derived Column Names: dwh_load_ts
+Derived Column: <add as new column>
+Expression: (DT_DBTIMESTAMP2,7)GETDATE()
+Data Type: [DT_DBTIMESTAMP2]	
+Scale: 7
 
+Derived Column Names: dwh_batch_id
+Derived Column: <add as new column>
+Expression: @[$Package::p_batch_id]
+Data Type: [DT_I4]
 
--- 04. gold_fact_sales_row_count
+Derived Column Names: date_key
+Derived Column: Replace 'date_key'
+Expression: REPLACENULL(date_key,-1)	
+Data Type: [DT_I4]
+
+Derived Column Names: customer_key
+Derived Column: Replace 'customer_key'
+Expression: REPLACENULL(customer_key,-1)
+Data Type: [DT_I4]
+
+Derived Column Names: payment_type_key
+Derived Column: Replace 'payment_type_key'
+Expression: REPLACENULL(cpayment_type_key,-1)
+Data Type: [DT_I4]
+
+-- 04.Row Count: gold_fact_sales_row_count
 user::fact_payments_rows
 
--- 05. TO:  golf_fact_payments_destination
+-- 05. OLE DB Destination: golf_fact_payments_destination
 [gold].[fact_payments]

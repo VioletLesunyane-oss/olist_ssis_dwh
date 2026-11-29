@@ -1,3 +1,6 @@
+-- =======================================
+-- SQL_create_dim_date
+-- =======================================
 DECLARE @batch_id INT = ?;
 DECLARE @current_date DATE = '2016-01-01';
 DECLARE @end_date DATE = '2019-12-31';

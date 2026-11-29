@@ -1,3 +1,6 @@
+-- ========================================
+-- SQL_merge_dim_geography
+-- ========================================
 DECLARE @batch_id INT = ?;
 
 MERGE [gold].[dim_geography] AS target

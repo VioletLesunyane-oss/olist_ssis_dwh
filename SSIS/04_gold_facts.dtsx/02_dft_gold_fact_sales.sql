@@ -5,7 +5,7 @@
                 -- 04. Row Count
                     -- 05. OLE DB Destination
 
--- 01. FROM: silver_order_items
+-- 01. OLE DB Source: silver_order_items
 SELECT 
     oi.[order_id],
     oi.[order_item_id],
@@ -97,11 +97,46 @@ columns:
     - Tick: order_status_key
     - Match: order_status to order_status
 
--- 03. gold_fact_sales_matadata
+-- 03. Derived Columns: gold_fact_sales_matadata
+Derived Column Names: dwh_load_ts
+Derived Column: <add as new column>
+Expression: (DT_DBTIMESTAMP2,7)GETDATE()
+Data Type: [DT_DBTIMESTAMP2]	
+Scale: 7
 
+Derived Column Names: dwh_batch_id
+Derived Column: <add as new column>
+Expression: @[$Package::p_batch_id]
+Data Type: [DT_I4]
 
--- 04. gold_fact_sales_row_count
+Derived Column Names: date_key
+Derived Column: Replace 'date_key'
+Expression: REPLACENULL(date_key,-1)	
+Data Type: [DT_I4]
+
+Derived Column Names: customer_key
+Derived Column: Replace 'customer_key'
+Expression: REPLACENULL(customer_key,-1)
+Data Type: [DT_I4]
+
+Derived Column Names: product_key	
+Derived Column: Replace 'product_key'
+Expression: REPLACENULL(product_key,-1)
+Data Type: [DT_I4]
+
+Derived Column Names: seller_key
+Derived Column: Replace 'seller_key'	
+Expression: REPLACENULL(seller_key,-1)
+Data Type: [DT_I4]
+
+Derived Column Names: order_status_key
+Derived Column: Replace 'order_status_key'
+Expression: REPLACENULL(order_status_key,-1)
+Data Type: [DT_I4]
+
+     		  											
+-- 04. Row Count: gold_fact_sales_row_count
 user::fact_sales_rows
 
--- 05. TO:  golf_fact_sales_destination
+-- 05. OLE DB Destination:  golf_fact_sales_destination
 [gold].[fact_sales]

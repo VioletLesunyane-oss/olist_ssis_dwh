@@ -1,3 +1,6 @@
+-- ========================================
+-- SQL_scd2_dim_customers
+-- ========================================
 DECLARE @batch_id INT = ?;
 
 -- Build ordered timeline of customer location changes from orders

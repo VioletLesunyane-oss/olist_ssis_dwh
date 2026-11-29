@@ -1,3 +1,7 @@
+-- ========================================
+-- SQL_log_gold_dimensions
+-- ========================================
+
 DECLARE @batch_id INT = ?;
 DECLARE @pkg NVARCHAR(260) = ?;
 
@@ -16,8 +20,10 @@ SELECT @batch_id, @pkg, N'gold.dim_order_status', COUNT(*), COUNT(*), 0 FROM [go
 UNION ALL
 SELECT @batch_id, @pkg, N'gold.dim_payment_type', COUNT(*), COUNT(*), 0 FROM [gold].[dim_payment_type] WHERE [payment_type_key] <> -1;
 
+
 --Parameter Mapping
 
 Variable Name	                    Direction	 Data Type	 Parameter Name	 Parameter Size
 $Package::p_batch_id	            Input	     LONG	     0	             -1
 System::PackageName	                Input	     NVARCHAR	 1	             260
+

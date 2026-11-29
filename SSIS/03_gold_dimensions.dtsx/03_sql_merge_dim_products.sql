@@ -1,3 +1,6 @@
+-- ========================================
+-- SQL_merge_dim_products
+-- ========================================
 DECLARE @batch_id INT = ?;
 
 MERGE [gold].[dim_product] AS target

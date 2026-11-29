@@ -1,3 +1,7 @@
+-- ========================================
+-- SQL_merge_dim_order_status
+-- ========================================
+
 DECLARE @batch_id INT = ?;
 
 MERGE [gold].[dim_order_status] AS target
@@ -10,6 +14,7 @@ ON target.[order_status] = source.[order_status]
 WHEN NOT MATCHED BY TARGET THEN
     INSERT ([order_status], [is_delivered], [dwh_batch_id])
     VALUES (source.[order_status], source.[is_delivered], @batch_id);
+
 
 --Parameter Mapping
 

@@ -35,9 +35,9 @@ INSERT INTO etl.load_log (batch_id, package_name, table_name, rows_read, rows_wr
 VALUES (?, ?, 'silver.category_translation', ?, ?, 0);
 
 --Parameter Mapping
---NOTE: All sql tables use same parameter mappings, but variables change for each table
-Variable Name	Direction	            Data   Type	 Parameter Name	 Parameter Size
-$Package::p_batch_id	              Input	 LONG	     0	             -1
-System::PackageName	                Input	 NVARCHAR	 1	             260
-User::silver_cust_rows_written	    Input	 NUMERIC	 2	             -1
-User::silver_cust_rows_written	    Input	 NUMERIC	 3	             -1
+--NOTE: All etl.load_log tables use same parameter mappings, but variables change for each table
+Variable Name	                   Direction    Data Type	 Parameter Name	 Parameter Size
+$Package::p_batch_id	            Input	    LONG	     0	             -1
+System::PackageName	                Input	    NVARCHAR	 1	             260
+User::silver_cust_rows_written	    Input	    NUMERIC	     2	             -1
+User::silver_cust_rows_written	    Input	    NUMERIC	     3	             -1
